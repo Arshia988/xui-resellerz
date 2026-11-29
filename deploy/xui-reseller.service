@@ -1,0 +1,19 @@
+# Installed automatically by install.sh - kept here for reference
+[Unit]
+Description=3x-ui Reseller Panel
+After=network-online.target x-ui.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/xui-reseller
+ExecStart=/opt/xui-reseller/venv/bin/python /opt/xui-reseller/manage.py run
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/opt/xui-reseller/data
+
+[Install]
+WantedBy=multi-user.target
