@@ -34,7 +34,7 @@ bash install.sh install
 ### روش ۲: نصب با یک لینک از گیت‌هاب
 پروژه را در یک مخزن گیت‌هاب (ترجیحاً خصوصی یا شخصی) قرار دهید. در خط `XR_REPO` فایل `install.sh`، آدرس مخزن خود را بنویسید. بعد روی هر سرور فقط این دستور را اجرا کنید:
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/<USER>/<REPO>/main/install.sh) install
+bash <(curl -Ls https://raw.githubusercontent.com/Arshia988/xui-resellerz/main/install.sh) install
 ```
 
 ### نصاب این کارها را خودکار انجام می‌دهد
