@@ -49,8 +49,14 @@ app/services/xui/        v3.py و legacy.py: آداپتورهای پنل + تش�
 app/services/clients.py  منطق کسب‌وکار: ساخت/تمدید/حجم/حذف و حساب اعتبار
 app/services/sync.py     همگام‌سازی دوره‌ای مصرف
 app/routers/             API مدیر و نماینده (مسیرهای مشترک در common.py)
-static/                  رابط کاربری فارسی RTL (بدون وابستگی به CDN)
-tests/                   شبیه‌ساز پنل (هر دو نسخه) و تست End-to-End
+static/                  رابط کاربری فارسی RTL بدون وابستگی به CDN
+  js/theme.js            تم روشن، تاریک یا خودکار (قبل از اولین رندر)
+  js/charts.js           نمودارهای SVG (window.XRCharts)
+  js/core.js             هسته (window.XR): API، مودال، منو، Toast، Shell و Router
+  js/dash.js             ویجت‌های داشبورد (window.Dash)
+  js/clients.js          جدول، فیلتر و پنجره‌های کاربر (window.ClientUI)
+  js/admin.js, reseller.js  صفحات هر پنل
+tests/                   شبیه‌ساز پنل (هر دو نسخه)، تست End-to-End و تست UI با DOM شبیه‌سازی‌شده (minidom/browser_env)
 ```
 
 ## ۳. امنیت

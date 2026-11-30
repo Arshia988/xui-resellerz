@@ -217,7 +217,7 @@ pg = httpx.get(APP + "/")
 check(pg.status_code == 200 and "reseller.js" in pg.text and "script-src 'self'" in pg.headers.get("content-security-policy", ""),
       "reseller page + CSP")
 check(httpx.get(APP + ADMIN).status_code == 302 and "admin.js" in httpx.get(APP + ADMIN + "/").text, "admin page on secret path")
-check(httpx.get(APP + "/static/js/common.js").status_code == 200, "static assets")
+check(all(httpx.get(APP + f"/static/js/{f}.js").status_code == 200 for f in ("theme", "charts", "core", "dash", "clients", "admin", "reseller")) and httpx.get(APP + "/static/css/app.css").status_code == 200, "static assets")
 check(httpx.get(APP + "/admin/").status_code == 404, "default /admin path not exposed")
 
 print(f"\nALL {passed} CHECKS PASSED ({mode})")

@@ -34,4 +34,6 @@ run_suite test_features.py v3 0
 echo "================ FRONTEND (real API responses) ================"
 node tests/test_frontend.js "$FX/fixtures" "$FX/html"
 python3 tests/check_html.py "$FX/html"
+echo "================ UI END-TO-END (real scripts + real backend, all panel types) ================"
+for C in "v3 1" "legacy 1" "v3 0"; do echo "---- UI: $C"; bash tests/run_ui.sh $C || exit 1; done
 echo "ALL SUITES PASSED"

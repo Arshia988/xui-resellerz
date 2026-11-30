@@ -74,46 +74,61 @@ class LoginIn(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
-def filter_clients(rows: list[Client], search: str = "", status: str = "") -> list[Client]:
+def _matches_status(c: Client, status: str) -> bool:
+    st = svc.status_of(c)
+    if status in ("online", "offline"):
+        on = online_svc.is_online(c)
+        return on is not None and on == (status == "online")
+    if status == "usage":
+        return c.billing == "usage"
+    if status == "near":
+        return svc.is_near(c)
+    if status == "inactive":
+        return st != "active"
+    if status == "hwid_full":
+        return bool(c.limit_hwid) and (c.hwid_count or 0) >= c.limit_hwid
+    return st == status
+
+
+def filter_clients(rows: list[Client], search: str = "", status: str = "", presence: str = "",
+                   billing: str = "") -> list[Client]:
+    """search: username / panel email / note / subId; status: account state (see _matches_status);
+    presence: online | offline (independent of status, so e.g. "active + offline" can be combined);
+    billing: usage | alloc."""
     s = (search or "").strip().lower()
     out = []
     for c in rows:
         if s and s not in c.username.lower() and s not in c.email.lower() and s not in (c.note or "").lower() \
                 and s not in (c.sub_id or "").lower():
             continue
-        if status:
-            st = svc.status_of(c)
-            if status in ("online", "offline"):
-                on = online_svc.is_online(c)
-                if on is None or on != (status == "online"):
-                    continue
-            elif status == "usage":
-                if c.billing != "usage":
-                    continue
-            elif status == "near":
-                if not svc.is_near(c):
-                    continue
-            elif status == "inactive":
-                if st == "active":
-                    continue
-            elif st != status:
-                continue
+        if status and not _matches_status(c, status):
+            continue
+        if presence in ("online", "offline") and not _matches_status(c, presence):
+            continue
+        if billing in ("usage", "alloc") and (c.billing or "alloc") != billing:
+            continue
         out.append(c)
     return out
 
 
-SORTS = {
-    "new": (lambda c: -(c.id or 0)),
-    "name": (lambda c: c.username),
-    "usage": (lambda c: -c.used),
-    "remaining": (lambda c: (c.total_bytes - c.used) if c.total_bytes > 0 else float("inf")),
-    "expiry": (lambda c: c.expiry_ms if c.expiry_ms > 0 else float("inf")),
-    "online": (lambda c: (0 if online_svc.is_online(c) else 1, -online_svc.last_seen(c))),
+_INF = float("inf")
+# key -> (ascending key function, default direction). Unknown / unlimited values sort last in the default direction.
+SORTS: dict[str, tuple[Callable[[Client], object], str]] = {
+    "new": (lambda c: c.id or 0, "desc"),
+    "name": (lambda c: c.username, "asc"),
+    "usage": (lambda c: c.used, "desc"),
+    "total": (lambda c: c.total_bytes if c.total_bytes > 0 else _INF, "desc"),
+    "remaining": (lambda c: (c.total_bytes - c.used) if c.total_bytes > 0 else _INF, "asc"),
+    "expiry": (lambda c: c.expiry_ms if c.expiry_ms > 0 else _INF, "asc"),
+    "online": (lambda c: (1 if online_svc.is_online(c) else 0, online_svc.last_seen(c)), "desc"),
+    "devices": (lambda c: c.hwid_count if (c.hwid_count or 0) >= 0 else -1, "desc"),
 }
 
 
-def sort_clients(rows: list[Client], sort: str) -> list[Client]:
-    return sorted(rows, key=SORTS.get(sort, SORTS["new"]))
+def sort_clients(rows: list[Client], sort: str, direction: str = "") -> list[Client]:
+    key, default = SORTS.get(sort, SORTS["new"])
+    d = direction if direction in ("asc", "desc") else default
+    return sorted(rows, key=key, reverse=(d == "desc"))
 
 
 def build_stats(db: Session, rows: list[Client], rid: int | None, credit: dict | None) -> dict:

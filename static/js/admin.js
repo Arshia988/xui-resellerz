@@ -1,15 +1,15 @@
+/* Super-admin panel. */
 "use strict";
 (() => {
   const { esc, fa, bytes, date, datetime, api, toast, modal, busy, on, formData, badge, icon } = XR;
   XR.state.base = location.pathname.replace(/\/+$/, "") + "/api";
   let me = null, inbounds = [], resellers = [];
-  let listState = { page: 1, search: "", status: "", sort: "new", reseller_id: "" };
+  let listState = { page: 1, size: 25, search: "", status: "", presence: "", billing: "", sort: "new", dir: "", reseller_id: "" };
   let logState = { page: 1, reseller_id: "", action: "", actor_type: "" };
   let dashScope = "", repState = { days: 30, reseller_id: "" };
   let rerender = () => {};
   XR.state.onAuthFail = () => showLogin();
-
-  const ACTIONS = { "client.create": "ساخت کاربر", "client.traffic": "تغییر حجم", "client.expiry": "تغییر زمان", "client.renew": "تمدید", "client.enable": "فعال‌سازی", "client.disable": "غیرفعال‌سازی", "client.reset": "ریست مصرف", "client.edit": "ویرایش کاربر", "client.regenerate": "تغییر لینک", "client.delete": "حذف کاربر", "client.transfer": "انتقال کاربر", "client.import": "وارد کردن کاربر", "client.inbounds": "تغییر اینباند", "client.hwid": "محدودیت دستگاه", "client.hwid_remove": "حذف دستگاه", "client.settle": "تسویه مصرف", "client.billing": "تغییر نحوه کسر", "auth.login": "ورود", "auth.password": "تغییر رمز", "admin.login_failed": "ورود ناموفق مدیر", "reseller.create": "ساخت نماینده", "reseller.update": "ویرایش نماینده", "reseller.credit": "تغییر اعتبار", "reseller.active": "فعال‌سازی نماینده", "reseller.suspended": "مسدودسازی نماینده", "reseller.password": "تغییر رمز نماینده", "reseller.delete": "حذف نماینده", "reseller.lock_clients": "قفل کاربران نماینده", "reseller.unlock_clients": "رفع قفل کاربران", "reseller.credit_hold": "توقف کاربران (اتمام اعتبار)", "reseller.credit_release": "ازسرگیری کاربران" };
+  const ACTIONS = Dash.ACTIONS;
   const REASONS = { create: "ساخت کاربر", traffic_add: "افزایش حجم", traffic_reduce: "کاهش حجم", renew: "تمدید", renew_refund: "برگشت باقی‌مانده", reset_traffic: "ریست مصرف", delete_refund: "برگشت حذف", admin_add: "شارژ مدیر", admin_sub: "کسر مدیر", admin_initial: "اعتبار اولیه", admin_import: "وارد کردن کاربر", usage: "کسر مصرف واقعی" };
 
   async function loadRefs() {
@@ -18,142 +18,158 @@
   }
   function showLogin() {
     XR.loginPage({ brand: "مدیریت نمایندگی", subtitle: "ورود مدیر اصلی", onSubmit: async (d) => {
-      await api("/auth/login", { method: "POST", body: d, noAuthRedirect: true }); start();
+      await api("/auth/login", { method: "POST", body: d, noAuthRedirect: true }); await start();
     } });
   }
-  const resOptions = (sel = "", { all = "همه نمایندگان", admin = true } = {}) => `<option value="">${all}</option>${admin ? `<option value="0">فقط مدیر</option>` : ""}${resellers.map((r) => `<option value="${r.id}" ${String(r.id) === String(sel) ? "selected" : ""}>${esc(r.username)}</option>`).join("")}`;
+  const resOptions = (sel = "", { all = "همه نمایندگان", admin = true } = {}) => `<option value="">${all}</option>${admin ? `<option value="0" ${String(sel) === "0" ? "selected" : ""}>فقط مدیر</option>` : ""}${resellers.map((r) => `<option value="${r.id}" ${String(r.id) === String(sel) ? "selected" : ""}>${esc(r.username)}</option>`).join("")}`;
+  const creditRows = (items, withRes = false) => `<div class="table-wrap"><table class="t responsive"><thead><tr><th>زمان</th>${withRes ? "<th>نماینده</th>" : ""}<th>شرح</th><th>تغییر</th><th>مانده</th><th>توسط</th></tr></thead><tbody>
+    ${items.map((x) => `<tr><td data-l="زمان" class="small">${datetime(x.created_at)}</td>${withRes ? `<td data-l="نماینده" class="ltr">${esc(x.reseller)}</td>` : ""}<td data-l="شرح">${REASONS[x.reason] || esc(x.reason)} <span class="small muted ltr">${esc(x.client)}</span></td><td data-l="تغییر" class="ltr num ${x.delta >= 0 ? "delta-up" : "delta-down"}">${x.delta >= 0 ? "+" : ""}${bytes(x.delta)}</td><td data-l="مانده" class="num">${bytes(x.balance)}</td><td data-l="توسط" class="small ltr">${esc(x.actor)}</td></tr>`).join("") || `<tr><td colspan="6">${XR.emptyBox("موردی نیست", "wallet")}</td></tr>`}
+  </tbody></table></div>`;
 
   // ---------------- reseller dialogs ----------------
   function resellerForm(r) {
     const isNew = !r; r = r || { max_users: 0, max_days: 0, max_user_gb: 0, allowed_inbounds: [], allow_refund: true, can_delete: true, can_reset_traffic: false, expire_at: 0, note: "", name: "" };
     const exp = r.expire_at ? new Date(r.expire_at).toISOString().slice(0, 10) : "";
-    const pw = Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => "abcdefghijkmnpqrstuvwxyz23456789"[b % 32]).join("");
-    const m = modal(isNew ? "نماینده جدید" : `ویرایش نماینده ${esc(r.username)}`, `<form class="form" id="rf">
-      ${isNew ? `<div class="row"><label class="f">نام کاربری<input type="text" name="username" required minlength="3" maxlength="32" class="ltr"></label>
-        <label class="f">رمز عبور<input type="text" name="password" required minlength="8" class="ltr" value="${pw}"></label></div>
-        <div class="row"><label class="f">پیشوند ایمیل کاربران<input type="text" name="prefix" required minlength="2" maxlength="10" pattern="[a-z0-9]{2,10}" class="ltr" placeholder="ali"><span class="hint">کاربران با نام prefix_username در پنل ساخته می‌شوند</span></label>
-        <label class="f">اعتبار اولیه (گیگ)<input type="number" name="credit_gb" min="0" step="0.01" value="100"></label></div>` : ""}
-      <label class="f">نام نمایشی<input type="text" name="name" value="${esc(r.name)}"></label>
-      <div class="row"><label class="f">سقف تعداد کاربران<input type="number" name="max_users" min="0" value="${r.max_users}"><span class="hint">۰ = نامحدود</span></label>
-      <label class="f">حداکثر مدت هر کاربر (روز)<input type="number" name="max_days" min="0" value="${r.max_days}"><span class="hint">۰ = نامحدود</span></label></div>
-      <div class="row"><label class="f">حداکثر حجم هر کاربر (گیگ)<input type="number" name="max_user_gb" min="0" value="${r.max_user_gb}"><span class="hint">۰ = نامحدود</span></label>
-      <label class="f">انقضای حساب نماینده<input type="date" name="expire_date" value="${exp}" class="ltr"><span class="hint">خالی = بدون انقضا</span></label></div>
-      <div class="f"><span class="small muted">اینباندهای مجاز</span><div class="chips">${inbounds.map((i) => `<label class="chip-check"><input type="checkbox" name="allowed_inbounds" data-multi value="${i.id}" ${r.allowed_inbounds.includes(i.id) ? "checked" : ""}>${esc(i.remark)} <span class="muted small">${esc(i.protocol)}:${i.port}</span></label>`).join("") || `<span class="hint">اینباندی از پنل دریافت نشد</span>`}</div></div>
-      <div class="chips"><label class="check"><input type="checkbox" name="allow_refund" ${r.allow_refund ? "checked" : ""}> برگشت حجم استفاده‌نشده (حذف/کاهش)</label>
-      <label class="check"><input type="checkbox" name="can_delete" ${r.can_delete ? "checked" : ""}> اجازه حذف کاربر</label>
-      <label class="check"><input type="checkbox" name="can_reset_traffic" ${r.can_reset_traffic ? "checked" : ""}> اجازه ریست مصرف (با کسر اعتبار)</label></div>
-      <label class="f">یادداشت<textarea name="note" rows="2">${esc(r.note)}</textarea></label></form>`,
-    { foot: `<button class="btn primary" data-save>ذخیره</button><button class="btn ghost" data-close>انصراف</button>` });
+    const pw = Array.from(crypto.getRandomValues(new Uint8Array(10)), (b) => "abcdefghijkmnpqrstuvwxyz23456789"[b % 32]).join("");
+    const m = modal(isNew ? "نماینده جدید" : `ویرایش نماینده <span class="ltr">${esc(r.username)}</span>`, `<form class="form" id="rf" novalidate>
+      ${isNew ? `<fieldset><legend>حساب</legend><div class="row"><label class="f"><span>نام کاربری</span><input type="text" name="username" required minlength="3" maxlength="32" pattern="[a-z0-9][a-z0-9_.\\-]{2,31}" class="ltr" autocomplete="off"></label>
+        <label class="f"><span>رمز عبور</span><input type="text" name="password" required minlength="8" class="ltr" value="${pw}"><small class="hint">رمز تصادفی ساخته شد؛ می‌توانید تغییرش دهید</small></label></div>
+        <div class="row"><label class="f"><span>پیشوند کاربران</span><input type="text" name="prefix" required minlength="2" maxlength="10" pattern="[a-z0-9]{2,10}" class="ltr" placeholder="ali"><small class="hint">کاربران با نام prefix_username در پنل ساخته می‌شوند</small></label>
+        <label class="f"><span>اعتبار اولیه (گیگ)</span><input type="number" name="credit_gb" min="0" step="0.01" value="100"></label></div></fieldset>` : ""}
+      <fieldset><legend>مشخصات و محدودیت‌ها</legend>
+      <label class="f"><span>نام نمایشی</span><input type="text" name="name" value="${esc(r.name)}"></label>
+      <div class="row"><label class="f"><span>سقف تعداد کاربران</span><input type="number" name="max_users" min="0" value="${r.max_users}"><small class="hint">۰ = نامحدود</small></label>
+      <label class="f"><span>حداکثر مدت هر کاربر (روز)</span><input type="number" name="max_days" min="0" value="${r.max_days}"><small class="hint">۰ = نامحدود</small></label></div>
+      <div class="row"><label class="f"><span>حداکثر حجم هر کاربر (گیگ)</span><input type="number" name="max_user_gb" min="0" value="${r.max_user_gb}"><small class="hint">۰ = نامحدود</small></label>
+      <label class="f"><span>انقضای حساب نماینده</span><input type="date" name="expire_date" value="${exp}" class="ltr"><small class="hint">خالی = بدون انقضا</small></label></div></fieldset>
+      <fieldset><legend>اینباندهای مجاز</legend><div class="chips">${inbounds.map((i) => `<label class="chip-check"><input type="checkbox" name="allowed_inbounds" data-multi value="${i.id}" ${r.allowed_inbounds.includes(i.id) ? "checked" : ""}><span>${esc(i.remark)}</span><small class="ltr">${esc(i.protocol)}:${i.port}</small></label>`).join("") || `<span class="hint">اینباندی از پنل دریافت نشد</span>`}</div></fieldset>
+      <fieldset><legend>مجوزها</legend><div class="checks">
+        <label class="check"><input type="checkbox" name="allow_refund" ${r.allow_refund ? "checked" : ""}><span>برگشت حجم استفاده‌نشده (حذف / کاهش)</span></label>
+        <label class="check"><input type="checkbox" name="can_delete" ${r.can_delete ? "checked" : ""}><span>اجازه حذف کاربر</span></label>
+        <label class="check"><input type="checkbox" name="can_reset_traffic" ${r.can_reset_traffic ? "checked" : ""}><span>اجازه ریست مصرف (با کسر اعتبار)</span></label></div></fieldset>
+      <label class="f"><span>یادداشت</span><textarea name="note" rows="2">${esc(r.note)}</textarea></label></form>`,
+    { size: "md", icon: isNew ? "plus" : "edit", foot: `<button class="btn primary" data-save>${icon("check", "sm")}ذخیره</button><button class="btn ghost" data-close>انصراف</button>` });
     const f = m.querySelector("#rf");
     m.querySelector("[data-save]").addEventListener("click", (e) => busy(e.currentTarget, async () => {
-      if (!f.reportValidity()) return;
+      if (!f.reportValidity()) throw new Error("فیلدهای فرم را بررسی کنید");
       const d = formData(f);
       d.expire_at = d.expire_date ? new Date(d.expire_date + "T23:59:59").getTime() : 0; delete d.expire_date;
       ["max_users", "max_days", "max_user_gb"].forEach((k) => { d[k] = d[k] || 0; });
       d.allowed_inbounds = d.allowed_inbounds || [];
-      if (isNew) { d.username = d.username.trim().toLowerCase(); d.prefix = d.prefix.trim().toLowerCase(); d.credit_gb = d.credit_gb || 0; await api("/resellers", { method: "POST", body: d }); toast(`نماینده ساخته شد. رمز: ${d.password}`, "ok"); }
-      else { await api(`/resellers/${r.id}`, { method: "PUT", body: d }); toast("ذخیره شد", "ok"); }
+      if (isNew) { d.username = d.username.trim().toLowerCase(); d.prefix = d.prefix.trim().toLowerCase(); d.credit_gb = d.credit_gb || 0; await api("/resellers", { method: "POST", body: d }); toast(`نماینده ساخته شد. رمز: ${d.password}`, "ok", { title: "نماینده جدید" }); }
+      else { await api(`/resellers/${r.id}`, { method: "PUT", body: d }); toast("تغییرات ذخیره شد", "ok"); }
       m.close(); await loadRefs(); rerender();
     }).catch(() => {}));
   }
 
   async function resellerDetail(id) {
-    const m = modal("نماینده", `<div class="loading"><span class="spin"></span></div>`, { wide: true });
+    const m = modal("نماینده", XR.loadingBox(), { size: "lg" });
     async function load() {
       const [r, cl, s] = await Promise.all([api(`/resellers/${id}`), api("/credit-logs", { params: { reseller_id: id, size: 30 } }), api("/stats", { params: { reseller_id: id } })]);
-      m.querySelector(".modal-h h3").innerHTML = `<span class="ltr">${esc(r.username)}</span> ${r.status === "active" ? badge("active") : badge("suspended")}`;
-      const pct = r.granted > 0 ? Math.max(0, (r.credit / r.granted) * 100) : 0;
-      m.body.innerHTML = `<div class="grid g-3" style="margin-bottom:14px">
-          <div class="card stat"><div class="top"><span class="label">اعتبار باقی‌مانده</span></div><div class="credit"><div class="chart" style="width:70px;flex:none">${XRCharts.ring(pct, { size: 70, stroke: 8 })}</div><div class="meta"><span class="big num">${bytes(r.credit)}</span><span class="sub">از ${bytes(r.granted)}</span></div></div></div>
-          ${XR.statCard("مصرف امروز / این ماه", bytes(r.today), `ماه: ${bytes(r.month)}`, "info", "today")}
-          ${XR.statCard("کاربران", `${fa(r.users)}${r.max_users ? " / " + fa(r.max_users) : ""}`, `${fa(r.active)} فعال · ${fa(r.online)} آنلاین${r.held ? ` · ${fa(r.held)} متوقف` : ""}`, "ok", "users")}
+      m.setTitle(`<span class="ltr">${esc(r.username)}</span>${r.status === "active" ? badge("active") : badge("suspended")}`);
+      m.body.innerHTML = `<div class="grid g-3">
+          ${Dash.creditCard({ balance: r.credit, granted: r.granted, spent: s.credit ? s.credit.spent : 0, usage_charged: s.credit ? s.credit.usage_charged : 0 }, { title: "اعتبار باقی‌مانده" })}
+          ${XR.statCard("مصرف امروز", bytes(r.today), `این ماه: ${bytes(r.month)}`, "info", "today")}
+          ${XR.statCard("کاربران", `${fa(r.users)}${r.max_users ? `<small> / ${fa(r.max_users)}</small>` : ""}`, `${fa(r.active)} فعال · ${fa(r.online)} آنلاین${r.held ? ` · ${fa(r.held)} متوقف` : ""}`, "ok", "users")}
         </div>
-        <div class="card" style="margin-bottom:14px;padding:14px"><div class="card-head" style="margin-bottom:6px"><h3 style="font-size:14px">${icon("chart")}مصرف ۳۰ روز</h3></div><div class="chart">${XRCharts.bars(s.daily.map((d) => ({ label: XR.dayLabel(d.day), value: d.bytes })), { height: 150, fmt: (v) => bytes(v, true), labelEvery: 6, highlightLast: true })}</div></div>
-        <div class="kv">
-          <div><div class="k">نام</div><div class="v">${esc(r.name || "-")}</div></div>
-          <div><div class="k">پیشوند</div><div class="v ltr">${esc(r.prefix)}_</div></div>
-          <div><div class="k">حجم تخصیص‌یافته به کاربران</div><div class="v">${bytes(r.allocated)}</div></div>
-          <div><div class="k">مصرف فعلی کاربران</div><div class="v">${bytes(r.used)}</div></div>
-          <div><div class="k">کل اعتبار خرج‌شده</div><div class="v">${bytes(r.spent)}</div></div>
-          <div><div class="k">کاربران با کسر مصرف واقعی</div><div class="v">${fa(r.usage_billed)}</div></div>
-          <div><div class="k">آخرین ورود</div><div class="v small">${datetime(r.last_login)}</div></div>
-          <div><div class="k">انقضای حساب</div><div class="v small">${r.expire_at ? date(r.expire_at) : "ندارد"}</div></div>
-          <div><div class="k">اینباندها</div><div class="v small">${r.allowed_inbounds.map(ClientUI.ibName).map(esc).join("، ") || "-"}</div></div>
+        <div class="card section flat"><div class="card-head"><h3>${icon("chart")}مصرف ۳۰ روز</h3></div><div class="chart">${XRCharts.bars(s.daily.map((d) => ({ label: XR.dayLabel(d.day), value: d.bytes })), { height: 150, fmt: (v) => bytes(v, true), labelEvery: 6, highlightLast: true })}</div></div>
+        <div class="kv section">
+          <div><span class="k">نام</span><span class="v">${esc(r.name || "-")}</span></div>
+          <div><span class="k">پیشوند</span><span class="v ltr">${esc(r.prefix)}_</span></div>
+          <div><span class="k">حجم تخصیص‌یافته به کاربران</span><span class="v">${bytes(r.allocated)}</span></div>
+          <div><span class="k">مصرف فعلی کاربران</span><span class="v">${bytes(r.used)}</span></div>
+          <div><span class="k">کل اعتبار خرج‌شده</span><span class="v">${bytes(r.spent)}</span></div>
+          <div><span class="k">کاربران با کسر مصرف واقعی</span><span class="v">${fa(r.usage_billed)}</span></div>
+          <div><span class="k">آخرین ورود</span><span class="v small">${datetime(r.last_login)}</span></div>
+          <div><span class="k">انقضای حساب</span><span class="v small">${r.expire_at ? date(r.expire_at) : "ندارد"}</span></div>
+          <div><span class="k">مجوزها</span><span class="v small">${[r.allow_refund && "برگشت حجم", r.can_delete && "حذف", r.can_reset_traffic && "ریست"].filter(Boolean).join("، ") || "-"}</span></div>
+          <div><span class="k">اینباندها</span><span class="v small">${r.allowed_inbounds.map(ClientUI.ibName).map(esc).join("، ") || "-"}</span></div>
         </div>
-        <div class="btn-row" style="margin:14px 0">
-          <button class="btn primary" data-x="credit">${icon("wallet", "sm")}شارژ / کسر اعتبار</button><button class="btn" data-x="edit">ویرایش محدودیت‌ها</button>
-          <a class="btn" href="#/users" data-x="users">کاربران این نماینده</a><button class="btn" data-x="pass">تغییر رمز</button>
-          ${r.status === "active" ? `<button class="btn danger" data-x="suspend">مسدودسازی</button>` : `<button class="btn ok" data-x="activate">فعال‌سازی</button>`}
-          <button class="btn ghost" data-x="delete">حذف نماینده</button></div>
-        <h4>گردش اعتبار اخیر</h4><div class="table-wrap"><table class="t responsive"><thead><tr><th>زمان</th><th>شرح</th><th>تغییر</th><th>مانده</th><th>توسط</th></tr></thead><tbody>
-        ${cl.items.map((x) => `<tr><td data-l="زمان" class="small">${datetime(x.created_at)}</td><td data-l="شرح">${REASONS[x.reason] || esc(x.reason)} <span class="small muted ltr">${esc(x.client)}</span></td><td data-l="تغییر" class="ltr num ${x.delta >= 0 ? "delta-up" : "delta-down"}">${x.delta >= 0 ? "+" : ""}${bytes(x.delta)}</td><td data-l="مانده" class="num">${bytes(x.balance)}</td><td data-l="توسط" class="small ltr">${esc(x.actor)}</td></tr>`).join("") || `<tr><td colspan="5">${XR.emptyBox("موردی نیست", "wallet")}</td></tr>`}
-        </tbody></table></div>`;
+        <div class="action-list section">
+          <button class="btn primary" data-x="credit">${icon("wallet", "sm")}شارژ / کسر اعتبار</button><button class="btn" data-x="edit">${icon("edit", "sm")}ویرایش محدودیت‌ها</button>
+          <button class="btn" data-x="users">${icon("users", "sm")}کاربران این نماینده</button><button class="btn" data-x="pass">${icon("key", "sm")}تغییر رمز</button>
+          ${r.status === "active" ? `<button class="btn soft-danger" data-x="suspend">${icon("shield", "sm")}مسدودسازی</button>` : `<button class="btn ok" data-x="activate">${icon("check", "sm")}فعال‌سازی</button>`}
+          <button class="btn soft-danger" data-x="delete">${icon("trash", "sm")}حذف نماینده</button></div>
+        <h4 class="pane-h">گردش اعتبار اخیر</h4>${creditRows(cl.items)}`;
       const X = (k) => m.body.querySelector(`[data-x="${k}"]`);
       X("edit").addEventListener("click", () => { m.close(); resellerForm(r); });
-      X("users").addEventListener("click", () => { listState = { page: 1, search: "", status: "", sort: "new", reseller_id: String(r.id) }; m.close(); });
+      X("users").addEventListener("click", () => { listState = { ...listState, page: 1, search: "", status: "", presence: "", billing: "", reseller_id: String(r.id) }; m.close(); if (location.hash === "#/users") rerender(); else location.hash = "#/users"; });
       X("credit").addEventListener("click", () => {
-        const c = modal("تغییر اعتبار " + esc(r.username), `<form class="form" id="crf"><label class="f">مقدار (گیگ) – برای کسر، عدد منفی وارد کنید<input type="number" name="gb" step="0.01" required value="50"></label><label class="f">توضیح / شماره پرداخت<input type="text" name="reason" maxlength="200"></label>${r.held ? `<div class="alert info">${icon("info")}با شارژ اعتبار، ${fa(r.held)} کاربر متوقف‌شده خودکار فعال می‌شوند.</div>` : ""}</form>`, { foot: `<button class="btn primary" data-ok>اعمال</button><button class="btn ghost" data-close>انصراف</button>` });
-        c.querySelector("[data-ok]").addEventListener("click", (e) => busy(e.currentTarget, async () => { await api(`/resellers/${r.id}/credit`, { method: "POST", body: formData(c.querySelector("#crf")) }); c.close(); toast("اعتبار به‌روز شد", "ok"); load(); rerender(); }).catch(() => {}));
+        const c = modal(`تغییر اعتبار <span class="ltr">${esc(r.username)}</span>`, `<form class="form" id="crf" novalidate><div class="alert info">${icon("wallet")}<div>موجودی فعلی: <b>${bytes(r.credit)}</b></div></div>
+          <label class="f"><span>مقدار (گیگ)</span><input type="number" name="gb" step="0.01" required value="50"><small class="hint">برای کسر، عدد منفی وارد کنید</small></label>
+          <div class="presets" id="crp">${[10, 50, 100, 500, -10].map((v) => `<button type="button" class="chip" data-v="${v}">${v > 0 ? "+" : ""}${fa(v)} گیگ</button>`).join("")}</div>
+          <label class="f"><span>توضیح / شماره پرداخت</span><input type="text" name="reason" maxlength="200"></label>${r.held ? `<div class="alert info">${icon("info")}<div>با شارژ اعتبار، ${fa(r.held)} کاربر متوقف‌شده خودکار فعال می‌شوند.</div></div>` : ""}</form>`,
+          { size: "sm", icon: "wallet", foot: `<button class="btn primary" data-ok>اعمال</button><button class="btn ghost" data-close>انصراف</button>` });
+        c.querySelectorAll("#crp [data-v]").forEach((b) => b.addEventListener("click", () => { c.querySelector("[name=gb]").value = b.dataset.v; }));
+        c.querySelector("[data-ok]").addEventListener("click", (e) => busy(e.currentTarget, async () => {
+          const fm = c.querySelector("#crf"); if (!fm.reportValidity()) throw new Error("مقدار را وارد کنید");
+          const d = formData(fm); if (!d.gb) throw new Error("مقدار نمی‌تواند صفر باشد");
+          await api(`/resellers/${r.id}/credit`, { method: "POST", body: d }); c.close(); toast("اعتبار به‌روز شد", "ok"); load(); loadRefs().then(() => rerender());
+        }).catch(() => {}));
       });
       X("pass").addEventListener("click", () => {
-        const c = modal("رمز جدید", `<label class="f">رمز جدید (حداقل ۸ کاراکتر)<input type="text" id="np" minlength="8" class="ltr"></label><p class="hint">نشست‌های فعلی نماینده باطل می‌شود.</p>`, { foot: `<button class="btn primary" data-ok>ذخیره</button><button class="btn ghost" data-close>انصراف</button>` });
-        c.querySelector("[data-ok]").addEventListener("click", (e) => busy(e.currentTarget, async () => { await api(`/resellers/${r.id}/password`, { method: "POST", body: { password: c.querySelector("#np").value } }); c.close(); toast("رمز تغییر کرد", "ok"); }).catch(() => {}));
+        const c = modal("رمز جدید نماینده", `<label class="f"><span>رمز جدید (حداقل ۸ کاراکتر)</span><input type="text" id="np" minlength="8" class="ltr" required></label><p class="hint">نشست‌های فعلی نماینده باطل می‌شود.</p>`, { size: "sm", icon: "key", foot: `<button class="btn primary" data-ok>ذخیره</button><button class="btn ghost" data-close>انصراف</button>` });
+        c.querySelector("[data-ok]").addEventListener("click", (e) => busy(e.currentTarget, async () => { await api(`/resellers/${r.id}/password`, { method: "POST", body: { password: c.querySelector("#np").value } }); c.close(); toast("رمز نماینده تغییر کرد", "ok"); }).catch(() => {}));
       });
       const sus = X("suspend");
       if (sus) sus.addEventListener("click", () => {
-        const c = modal("مسدودسازی نماینده", `<p>نماینده دیگر نمی‌تواند وارد شود و نشست‌های فعلی او باطل می‌شود.</p><label class="check"><input type="checkbox" id="lk"> کاربران این نماینده هم روی پنل غیرفعال شوند</label>`, { foot: `<button class="btn danger" data-ok>مسدودسازی</button><button class="btn ghost" data-close>انصراف</button>` });
-        c.querySelector("[data-ok]").addEventListener("click", (e) => busy(e.currentTarget, async () => { const res = await api(`/resellers/${r.id}/status`, { method: "POST", body: { status: "suspended", lock_clients: c.querySelector("#lk").checked } }); c.close(); toast(`مسدود شد${res.clients_changed ? ` – ${fa(res.clients_changed)} کاربر قفل شد` : ""}`, "ok"); load(); rerender(); }).catch(() => {}));
+        const c = modal("مسدودسازی نماینده", `<div class="confirm danger"><span class="confirm-ico">${icon("alert")}</span><div>نماینده دیگر نمی‌تواند وارد شود و نشست‌های فعلی او باطل می‌شود.</div></div><label class="check"><input type="checkbox" id="lk"><span>کاربران این نماینده هم روی پنل غیرفعال شوند</span></label>`, { size: "sm", foot: `<button class="btn danger" data-ok>مسدودسازی</button><button class="btn ghost" data-close>انصراف</button>` });
+        c.querySelector("[data-ok]").addEventListener("click", (e) => busy(e.currentTarget, async () => { const res = await api(`/resellers/${r.id}/status`, { method: "POST", body: { status: "suspended", lock_clients: c.querySelector("#lk").checked } }); c.close(); toast(`مسدود شد${res.clients_changed ? ` · ${fa(res.clients_changed)} کاربر قفل شد` : ""}`, "ok"); load(); loadRefs().then(() => rerender()); }).catch(() => {}));
       });
-      const act = X("activate");
-      if (act) act.addEventListener("click", (e) => busy(e.currentTarget, async () => { const res = await api(`/resellers/${r.id}/status`, { method: "POST", body: { status: "active" } }); toast(`فعال شد${res.clients_changed ? ` – ${fa(res.clients_changed)} کاربر بازگردانی شد` : ""}`, "ok"); load(); rerender(); }).catch(() => {}));
+      const actv = X("activate");
+      if (actv) actv.addEventListener("click", (e) => busy(e.currentTarget, async () => { const res = await api(`/resellers/${r.id}/status`, { method: "POST", body: { status: "active" } }); toast(`فعال شد${res.clients_changed ? ` · ${fa(res.clients_changed)} کاربر بازگردانی شد` : ""}`, "ok"); load(); loadRefs().then(() => rerender()); }).catch(() => {}));
       X("delete").addEventListener("click", () => {
-        const c = modal("حذف نماینده", `<p>نماینده «${esc(r.username)}» حذف شود؟</p><label class="check"><input type="checkbox" id="dc"> کاربران او هم از پنل ثنایی حذف شوند (${fa(r.users)} کاربر)</label><p class="hint">در غیر این صورت کاربران روی پنل باقی می‌مانند و به مدیر منتقل می‌شوند.</p>`, { foot: `<button class="btn danger" data-ok>حذف</button><button class="btn ghost" data-close>انصراف</button>` });
-        c.querySelector("[data-ok]").addEventListener("click", (e) => busy(e.currentTarget, async () => { await api(`/resellers/${r.id}`, { method: "DELETE", params: { delete_clients: c.querySelector("#dc").checked } }); c.close(); m.close(); toast("حذف شد", "ok"); await loadRefs(); rerender(); }).catch(() => {}));
+        const c = modal("حذف نماینده", `<div class="confirm danger"><span class="confirm-ico">${icon("alert")}</span><div>نماینده «<b class="ltr">${esc(r.username)}</b>» حذف شود؟</div></div><label class="check"><input type="checkbox" id="dc"><span>کاربران او هم از پنل ثنایی حذف شوند (${fa(r.users)} کاربر)</span></label><p class="hint">در غیر این صورت کاربران روی پنل باقی می‌مانند و به مدیر منتقل می‌شوند.</p>`, { size: "sm", foot: `<button class="btn danger" data-ok>حذف نماینده</button><button class="btn ghost" data-close>انصراف</button>` });
+        c.querySelector("[data-ok]").addEventListener("click", (e) => busy(e.currentTarget, async () => { await api(`/resellers/${r.id}`, { method: "DELETE", params: { delete_clients: c.querySelector("#dc").checked } }); c.close(); m.close(); toast("نماینده حذف شد", "ok"); await loadRefs(); rerender(); }).catch(() => {}));
       });
     }
-    try { await load(); } catch (e) { m.body.innerHTML = `<div class="alert bad">${esc(e.message)}</div>`; }
+    try { await load(); } catch (e) { m.body.innerHTML = XR.errorBox(e.message); }
   }
   on("open-reseller", (t) => resellerDetail(Number(t.dataset.id)));
   on("new-reseller", () => resellerForm(null));
 
   function resellerTable(list) {
-    if (!list.length) return XR.emptyBox("هنوز نماینده‌ای ساخته نشده", "store");
+    if (!list.length) return XR.emptyBox("هنوز نماینده‌ای ساخته نشده", "store", "با دکمه «نماینده جدید» اولین نماینده را بسازید");
     return `<div class="table-wrap"><table class="t responsive"><thead><tr><th>نماینده</th><th>وضعیت</th><th>اعتبار باقی‌مانده</th><th>کاربران</th><th>آنلاین</th><th>مصرف امروز</th><th>مصرف ماه</th><th>آخرین ورود</th></tr></thead><tbody>
-      ${list.map((r) => { const pct = r.granted > 0 ? Math.min(100, Math.max(0, (r.credit / r.granted) * 100)) : 0; return `<tr class="click" data-act="open-reseller" data-id="${r.id}"><td data-l="نماینده"><div class="cell-user"><div class="avatar">${esc(r.username.slice(0, 1).toUpperCase())}</div><div><div class="nm ltr">${esc(r.username)}</div><div class="sub">${esc(r.name)}</div></div></div></td>
+      ${list.map((r) => { const pct = r.granted > 0 ? Math.min(100, Math.max(0, (r.credit / r.granted) * 100)) : 0; return `<tr class="click" data-act="open-reseller" data-id="${r.id}"><td data-l="نماینده"><div class="cell-user"><div class="avatar sm">${esc(r.username.slice(0, 1).toUpperCase())}</div><div class="cu-m"><b class="ltr">${esc(r.username)}</b><small>${esc(r.name)}</small></div></div></td>
         <td data-l="وضعیت">${r.status === "active" ? badge("active") : badge("suspended")}${r.held ? ` <span class="badge b-warn">${fa(r.held)} متوقف</span>` : ""}</td>
-        <td data-l="اعتبار"><div class="usage"><span class="small num">${bytes(r.credit)} / ${bytes(r.granted)}</span><div class="bar ${pct <= 10 ? "bad" : pct <= 25 ? "warn" : ""}"><i style="width:${pct.toFixed(1)}%"></i></div></div></td>
+        <td data-l="اعتبار"><div class="usage"><span class="small num">${bytes(r.credit)} <span class="muted">/ ${bytes(r.granted)}</span></span><div class="meter"><div class="meter-bar ${pct <= 10 ? "bad" : pct <= 25 ? "warn" : ""}"><i style="width:${pct.toFixed(1)}%"></i></div></div></div></td>
         <td data-l="کاربران" class="num">${fa(r.users)}${r.max_users ? " / " + fa(r.max_users) : ""} <span class="small muted">(${fa(r.active)} فعال)</span></td><td data-l="آنلاین" class="num">${fa(r.online)}</td>
         <td data-l="امروز" class="num">${bytes(r.today)}</td><td data-l="ماه" class="num">${bytes(r.month)}</td><td data-l="آخرین ورود" class="small muted">${datetime(r.last_login)}</td></tr>`; }).join("")}
     </tbody></table></div>`;
   }
 
-  // ---------------- import (select all across pages, duplicates excluded server-side) ----------------
+  // ---------------- import from the main panel (select-all across pages; duplicates rejected server-side) ----------------
   async function importDialog() {
     const sel = XR.Selection();
-    const st = { page: 1, size: 50, search: "", total: 0, emails: [], items: [] };
-    const m = modal(`${icon("download")}وارد کردن کاربران موجود پنل`, `
-      <div class="form" style="margin-bottom:14px">
-        <div class="row"><label class="f">مالک کاربران واردشده<select id="ir"><option value="">مدیر (بدون نماینده)</option>${resellers.map((r) => `<option value="${r.id}">${esc(r.username)}${r.name ? " - " + esc(r.name) : ""}</option>`).join("")}</select></label>
-        <div class="f"><span>جستجو</span><div class="search" style="position:relative">${icon("search", "sm")}<input type="search" id="iq" placeholder="ایمیل یا بخشی از آن…" style="padding-right:34px"></div></div></div>
+    const st = { page: 1, size: 50, search: "", total: 0, emails: [], items: [], managed: 0 };
+    const m = modal("وارد کردن کاربران از پنل اصلی", `
+      <div class="import-head">
+        <div class="row"><label class="f"><span>مالک کاربران واردشده</span><select id="ir"><option value="">مدیر (بدون نماینده)</option>${resellers.map((r) => `<option value="${r.id}">${esc(r.username)}${r.name ? " - " + esc(r.name) : ""}</option>`).join("")}</select></label>
+          <label class="f"><span>جستجو در کاربران پنل</span><div class="search">${icon("search", "sm")}<input type="search" id="iq" placeholder="ایمیل یا بخشی از آن…"></div></label></div>
         <div class="f" id="bill-wrap"><span>نحوه محاسبه اعتبار نماینده</span><div class="radio-cards">
-          <label class="radio-card"><input type="radio" name="billing" value="usage" checked><div><b>کسر مصرف واقعی (پیشنهادی)</b><span>از این به بعد هر مصرف جدید کاربر از اعتبار نماینده کم می‌شود؛ مصرف قبلی محاسبه نمی‌شود.</span></div></label>
+          <label class="radio-card"><input type="radio" name="billing" value="usage" checked><div><b>کسر مصرف واقعی <span class="badge b-ok">پیشنهادی</span></b><span>از این به بعد هر مصرف جدید کاربر از اعتبار نماینده کم می‌شود؛ مصرف قبلی محاسبه نمی‌شود.</span></div></label>
           <label class="radio-card"><input type="radio" name="billing" value="alloc_charge"><div><b>کسر کل حجم یک‌جا</b><span>حجم کل فعلی کاربر همین الان از اعتبار کم می‌شود.</span></div></label>
           <label class="radio-card"><input type="radio" name="billing" value="none"><div><b>بدون کسر</b><span>انتقال رایگان؛ فقط تغییرات بعدی (افزایش حجم/تمدید) محاسبه می‌شود.</span></div></label>
-        </div></div>
+        </div><small class="hint" id="bill-hint">برای کاربران مدیر اعتباری کسر نمی‌شود.</small></div>
       </div>
-      <div class="selbar"><span>${icon("check", "sm")} <span class="count" id="sc">۰</span> کاربر انتخاب شده</span>
-        <button class="btn sm ghost" id="sall">انتخاب همه (<span id="sallN">۰</span>)</button><button class="btn sm ghost" id="snone">لغو انتخاب همه</button><span class="spacer"></span>
-        <button class="btn sm primary" id="simp" disabled>${icon("download", "sm")}وارد کردن انتخاب‌شده‌ها</button></div>
-      <div id="il"><div class="loading"><span class="spin"></span></div></div>`, { wide: true });
+      <div class="selbar" id="selbar"><div class="selbar-info">${icon("check", "sm")}<b id="sc">۰</b><span>کاربر انتخاب شده از <b id="sallN">۰</b></span></div><span class="spacer"></span>
+        <button class="btn sm" id="sall">${icon("check", "sm")}انتخاب همه</button><button class="btn sm ghost" id="snone" disabled>لغو انتخاب همه</button></div>
+      <div id="il">${XR.loadingBox()}</div>`,
+    { size: "lg", icon: "download", foot: `<button class="btn primary" id="simp" disabled>${icon("download", "sm")}<span>وارد کردن <b id="simpN">۰</b> کاربر</span></button><button class="btn ghost" data-close>بستن</button><span class="spacer"></span><span class="small muted" id="imp-managed"></span>` });
     const $ = (q) => m.querySelector(q);
     const billWrap = $("#bill-wrap");
-    const syncOwner = () => { billWrap.style.opacity = $("#ir").value ? "1" : ".5"; billWrap.querySelectorAll("input").forEach((i) => { i.disabled = !$("#ir").value; }); };
+    const syncOwner = () => { const has = !!$("#ir").value; billWrap.classList.toggle("dim", !has); $("#bill-hint").classList.toggle("hidden", has); billWrap.querySelectorAll("input").forEach((i) => { i.disabled = !has; }); };
     $("#ir").addEventListener("change", syncOwner); syncOwner();
 
     function paintSel() {
       $("#sc").textContent = fa(sel.size());
+      $("#simpN").textContent = fa(sel.size());
       $("#sallN").textContent = fa(st.emails.length);
       $("#simp").disabled = sel.size() === 0;
+      $("#snone").disabled = sel.size() === 0;
+      $("#sall").disabled = !st.emails.length || sel.size() === st.emails.length;
+      $("#selbar").classList.toggle("active", sel.size() > 0);
       const pageKeys = st.items.map((c) => c.email);
       const head = $("#ipage");
       if (head) { const ps = sel.pageState(pageKeys); head.checked = ps === "all"; head.indeterminate = ps === "some"; }
@@ -161,34 +177,38 @@
     }
     async function load() {
       const r = await api("/panel-clients", { params: { search: st.search, page: st.page, size: st.size } });
-      Object.assign(st, { total: r.total, emails: r.emails, items: r.items });
+      Object.assign(st, { total: r.total, emails: r.emails, items: r.items, managed: r.managed || 0 });
       sel.keepOnly(await allCandidates()); // anything imported meanwhile (or no longer on the panel) leaves the selection
-      $("#il").innerHTML = r.items.length ? `<div class="table-wrap"><table class="t responsive"><thead><tr><th class="chk"><input type="checkbox" id="ipage" title="انتخاب این صفحه" aria-label="انتخاب این صفحه"></th><th>ایمیل</th><th>مصرف</th><th>انقضا</th><th>اینباند</th><th>وضعیت</th></tr></thead><tbody>
-        ${r.items.map((c) => `<tr><td class="chk" data-l=""><input type="checkbox" data-sel="${esc(c.email)}" aria-label="انتخاب"></td><td data-l="ایمیل" class="ltr"><b>${esc(c.email)}</b>${c.comment ? `<div class="xs muted">${esc(c.comment)}</div>` : ""}</td><td data-l="مصرف">${XR.usageBar(c.used, c.total)}</td><td data-l="انقضا" class="small">${XR.expiryText(c)}</td><td data-l="اینباند" class="small">${c.inbound_ids.map((i) => esc(ClientUI.ibName(i))).join("، ")}</td><td data-l="وضعیت">${c.enable ? badge("active") : badge("disabled")}</td></tr>`).join("")}</tbody></table></div>${XR.pager(r.total, r.page, r.size, "imp-page")}`
+      $("#imp-managed").textContent = `${fa(st.managed)} کاربر قبلاً در سیستم ثبت شده‌اند`;
+      $("#il").innerHTML = r.items.length ? `<div class="table-wrap"><table class="t responsive import-t"><thead><tr><th class="chk"><input type="checkbox" id="ipage" title="انتخاب همه موارد این صفحه" aria-label="انتخاب این صفحه"></th><th>ایمیل در پنل</th><th>مصرف</th><th>انقضا</th><th>اینباند</th><th>وضعیت</th></tr></thead><tbody>
+        ${r.items.map((c) => `<tr data-row="${esc(c.email)}"><td class="chk" data-l=""><input type="checkbox" data-sel="${esc(c.email)}" aria-label="انتخاب ${esc(c.email)}"></td><td data-l="ایمیل" class="ltr"><b>${esc(c.email)}</b>${c.comment ? `<div class="xs muted">${esc(c.comment)}</div>` : ""}</td><td data-l="مصرف">${XR.usageBar(c.used, c.total)}</td><td data-l="انقضا" class="small">${XR.expiryText(c)}</td><td data-l="اینباند" class="small">${c.inbound_ids.map((i) => esc(ClientUI.ibName(i))).join("، ")}</td><td data-l="وضعیت">${c.enable ? badge("active") : badge("disabled")}</td></tr>`).join("")}</tbody></table></div>${XR.pager(r.total, r.page, r.size, "imp-page")}`
         : XR.emptyBox(st.search ? "موردی با این جستجو پیدا نشد" : "همه کاربران پنل در سیستم ثبت شده‌اند", "check");
       const head = $("#ipage");
       if (head) head.addEventListener("change", () => { const ks = st.items.map((c) => c.email); if (head.checked) sel.addAll(ks); else sel.removeAll(ks); paintSel(); });
       m.querySelectorAll("[data-sel]").forEach((cb) => cb.addEventListener("change", () => { sel.toggle(cb.dataset.sel, cb.checked); paintSel(); }));
-      m.querySelectorAll("[data-act=imp-page]").forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); st.page = Number(b.dataset.page); load().catch(showErr); }));
+      m.querySelectorAll("[data-row]").forEach((tr) => tr.addEventListener("click", (e) => { if (e.target.closest("input")) return; const k = tr.dataset.row; sel.toggle(k); paintSel(); }));
       paintSel();
     }
+    on("imp-page", (b) => { st.page = Number(b.dataset.page); load().catch(showErr); });
     let allCache = null;
     async function allCandidates() { // every unmanaged email regardless of the current search
       if (!st.search) { allCache = st.emails; return allCache; }
       if (!allCache) allCache = (await api("/panel-clients", { params: { size: 1 } })).emails;
       return allCache;
     }
-    const showErr = (e) => { $("#il").innerHTML = `<div class="alert bad">${esc(e.message)}</div>`; };
+    const showErr = (e) => { $("#il").innerHTML = XR.errorBox(e.message); };
     let tmr;
     $("#iq").addEventListener("input", (e) => { clearTimeout(tmr); tmr = setTimeout(() => { st.search = e.target.value.trim(); st.page = 1; load().catch(showErr); }, 300); });
     $("#sall").addEventListener("click", () => { sel.addAll(st.emails); paintSel(); });
     $("#snone").addEventListener("click", () => { sel.clear(); paintSel(); });
     $("#simp").addEventListener("click", async (e) => {
+      const btn = e.currentTarget; // read before any await: currentTarget is null once dispatch has finished
       const rid = $("#ir").value;
       const billing = (m.querySelector("input[name=billing]:checked") || {}).value || "usage";
       const owner = rid ? resellers.find((x) => String(x.id) === rid).username : "مدیر";
-      if (!(await XR.confirmBox(`${fa(sel.size())} کاربر به «${esc(owner)}» منتقل شوند؟${rid ? `<br><span class="small muted">روش اعتبار: ${billing === "usage" ? "کسر مصرف واقعی" : billing === "alloc_charge" ? "کسر کل حجم یک‌جا" : "بدون کسر"}</span>` : ""}`))) return;
-      busy(e.currentTarget, async () => {
+      const btext = billing === "usage" ? "کسر مصرف واقعی" : billing === "alloc_charge" ? "کسر کل حجم یک‌جا" : "بدون کسر";
+      if (!(await XR.confirmBox(`<b>${fa(sel.size())}</b> کاربر به «<b>${esc(owner)}</b>» منتقل شوند؟${rid ? `<br><span class="small muted">روش اعتبار: ${btext}</span>` : ""}`, { okText: "وارد کردن", title: "وارد کردن کاربران" }))) return;
+      busy(btn, async () => {
         const emails = sel.values();
         let imported = 0; const skipped = [];
         for (let i = 0; i < emails.length; i += 500) { // chunks keep each request small
@@ -196,8 +216,8 @@
           imported += res.count; skipped.push(...res.skipped);
         }
         sel.clear(); allCache = null; st.page = 1;
-        toast(`${fa(imported)} کاربر وارد شد${skipped.length ? ` · ${fa(skipped.length)} مورد رد شد (تکراری/یافت‌نشده)` : ""}`, imported ? "ok" : "err");
-        if (skipped.length) console.info("skipped", skipped);
+        toast(`${fa(imported)} کاربر وارد شد${skipped.length ? ` · ${fa(skipped.length)} مورد رد شد` : ""}`, imported ? "ok" : "err", { title: "وارد کردن کاربران" });
+        if (skipped.length) modal("موارد ردشده", `<p class="small muted">این موارد وارد نشدند (برای جلوگیری از تکرار یا به دلیل نبودن در پنل):</p><div class="table-wrap"><table class="t"><thead><tr><th>ایمیل</th><th>دلیل</th></tr></thead><tbody>${skipped.map((x) => `<tr><td class="ltr">${esc(x.email)}</td><td>${esc(x.reason)}</td></tr>`).join("")}</tbody></table></div>`, { size: "sm", icon: "alert", foot: `<button class="btn" data-close>بستن</button>` });
         await load(); rerender();
       }).catch(() => {});
     });
@@ -207,106 +227,111 @@
 
   // ---------------- pages ----------------
   const routes = {
-    dashboard: { title: "داشبورد", render: async (v) => {
-      const s = await api("/stats", { params: { reseller_id: dashScope } });
-      const sy = s.sync;
-      document.getElementById("top-actions").innerHTML = `<select id="scope" aria-label="محدوده آمار" style="min-width:170px">${resOptions(dashScope, { all: "کل سیستم" })}</select><button class="btn ghost" data-act="sync" title="همگام‌سازی فوری">${icon("refresh", "sm")}<span class="lbl">همگام‌سازی</span></button>`;
+    dashboard: { title: "داشبورد", sub: "نمای کلی مصرف، اعتبار و کاربران", render: async (v) => {
+      const [s, lg] = await Promise.all([api("/stats", { params: { reseller_id: dashScope } }), api("/logs", { params: { size: 20, reseller_id: dashScope && dashScope !== "0" ? dashScope : "" } }).catch(() => ({ items: [] }))]);
+      const sy = s.sync || {};
+      document.getElementById("top-actions").innerHTML = `<select id="scope" aria-label="محدوده آمار">${resOptions(dashScope, { all: "کل سیستم" })}</select><button class="btn ghost" data-act="sync" title="همگام‌سازی فوری با پنل">${icon("refresh", "sm")}<span class="lbl">همگام‌سازی</span></button>`;
       document.getElementById("scope").addEventListener("change", (e) => { dashScope = e.target.value; rerender(); });
-      const credit = !!s.credit && dashScope !== "";
-      v.innerHTML = `${sy.last_error ? `<div class="alert bad">${icon("alert")}خطای همگام‌سازی با پنل: ${esc(sy.last_error)}</div>` : ""}
-        ${dashScope === "" ? `<div class="grid g-4">
-          ${XR.statCard("نمایندگان", fa(resellers.length), `${fa(resellers.filter((r) => r.status === "active").length)} فعال`, "info", "store")}
-          ${XR.statCard("مجموع اعتبار باقی‌مانده نمایندگان", bytes(s.credit.balance), `از ${bytes(s.credit.granted)} شارژشده`, "violet", "wallet")}
-          ${XR.statCard("کسرشده بابت مصرف واقعی", bytes(s.credit.usage_charged), "از اعتبار نمایندگان (کاربران واردشده)", "", "activity")}
-          ${XR.statCard("حجم تخصیص‌یافته به کاربران", bytes(s.usage.allocated_to_users), `${fa(s.counts.near)} کاربر رو به اتمام`, "warn", "box")}
-        </div><div class="section"></div>` : ""}
-        ${Dash.kpis(s, { credit })}
-        ${Dash.charts(s)}
-        ${dashScope === "" ? `<div class="card section"><div class="card-head"><h3>${icon("store")}عملکرد نمایندگان</h3><a class="btn sm ghost" href="#/resellers">مدیریت</a></div>${resellerTable(s.resellers)}</div>` : ""}
-        <div class="small muted section">آخرین همگام‌سازی موفق: ${datetime(sy.last_ok)} (${fa(sy.duration_ms || 0)}ms) · حالت API: ${esc(sy.mode || "-")} · ${fa(sy.panel_clients || 0)} کلاینت در پنل · ${fa(sy.missing || 0)} کاربر یافت‌نشده · مصرف ثبت‌شده در آخرین دور: ${bytes(sy.accounted || 0)}</div>`;
+      const all = dashScope === "";
+      const credit = !!s.credit && dashScope !== "0";
+      const strip = all ? `<div class="meta-strip">
+          <span>${icon("store", "sm")}نمایندگان: <b>${fa(resellers.length)}</b> <span class="muted">(${fa(resellers.filter((r) => r.status === "active").length)} فعال)</span></span>
+          <span>${icon("activity", "sm")}کسرشده بابت مصرف واقعی: <b>${bytes(s.credit.usage_charged)}</b></span>
+          <span>${icon("box", "sm")}حجم تخصیص‌یافته به کاربران: <b>${bytes(s.usage.allocated_to_users)}</b></span>
+          <span>${icon("chart", "sm")}مجموع مصرف فعلی: <b>${bytes(s.usage.current_total)}</b></span></div>` : "";
+      const d = Dash.body(s, { credit, creditTitle: all ? "اعتبار کل نمایندگان" : "اعتبار نمایندگی", logs: lg.items, logsHref: "#/logs", usersExtra: strip });
+      v.innerHTML = `${sy.last_error ? `<div class="alert bad">${icon("alert")}<div><b>خطای همگام‌سازی با پنل</b><div>${esc(sy.last_error)}</div></div></div>` : ""}
+        ${d.html}
+        ${all ? `<div class="card section"><div class="card-head"><h3>${icon("store")}عملکرد نمایندگان</h3><a class="btn sm ghost" href="#/resellers">مدیریت نمایندگان</a></div>${resellerTable(s.resellers || [])}</div>` : ""}
+        <div class="foot-meta">${icon("refresh", "sm")}آخرین همگام‌سازی موفق: ${datetime(sy.last_ok)} (${fa(sy.duration_ms || 0)}ms) · حالت API: ${esc(sy.mode || "-")} · ${fa(sy.panel_clients || 0)} کلاینت در پنل · ${fa(sy.missing || 0)} کاربر یافت‌نشده · مصرف ثبت‌شده در آخرین دور: ${bytes(sy.accounted || 0)}</div>`;
+      d.bind(v);
       XR.every(async () => { const l = await api("/stats/live", { params: { reseller_id: dashScope } }); Dash.applyLive(v, l); }, 10000);
-      XR.every(async () => { if (!document.querySelector(".modal-bg")) await rerender(); }, 120000);
+      XR.every(async () => { if (!XR.state.modals.length) await rerender(); }, 120000);
     } },
-    resellers: { title: "نمایندگان", render: async (v) => {
+    resellers: { title: "نمایندگان", sub: "ساخت، شارژ اعتبار و مدیریت دسترسی نمایندگان", render: async (v) => {
       await loadRefs();
       document.getElementById("top-actions").innerHTML = `<button class="btn primary" data-act="new-reseller">${icon("plus", "sm")}<span class="lbl">نماینده جدید</span></button>`;
       v.innerHTML = `<div class="card">${resellerTable(resellers)}</div>`;
     } },
-    users: { title: "همه کاربران", render: async (v) => {
+    users: { title: "همه کاربران", sub: "کاربران همه نمایندگان و کاربران مدیر", render: async (v, params) => {
+      if (params.reseller_id !== undefined) listState.reseller_id = params.reseller_id;
       document.getElementById("top-actions").innerHTML = `<button class="btn ghost" data-act="import">${icon("download", "sm")}<span class="lbl">وارد کردن از پنل</span></button><button class="btn primary" data-act="new-client">${icon("plus", "sm")}<span class="lbl">کاربر جدید</span></button>`;
-      ClientUI.listPage(v, { stateObj: listState, load: loadList, extraFilters: `<select id="rs" aria-label="نماینده">${resOptions(listState.reseller_id)}</select>` });
+      ClientUI.listPage(v, { stateObj: listState, load: loadList, extraFilters: `<select id="rs" data-rf aria-label="نماینده">${resOptions(listState.reseller_id)}</select>` });
       v.querySelector("#rs").addEventListener("change", (e) => { listState.reseller_id = e.target.value; listState.page = 1; loadList(); });
       await loadList();
       XR.every(() => loadList(true), 30000);
     } },
-    usage: { title: "گزارش مصرف", render: async (v) => {
+    usage: { title: "گزارش مصرف", sub: "مصرف واقعی هر کاربر در بازه انتخابی", render: async (v) => {
       const r = await api("/usage-report", { params: { days: repState.days, reseller_id: repState.reseller_id } });
       const total = r.items.reduce((a, x) => a + x.used, 0), billed = r.items.reduce((a, x) => a + x.billed, 0);
       v.innerHTML = `<div class="card"><div class="toolbar"><div class="seg" id="rd">${[1, 7, 30, 90].map((d) => `<button data-d="${d}" class="${d === repState.days ? "active" : ""}">${d === 1 ? "امروز" : fa(d) + " روز"}</button>`).join("")}</div>
-        <select id="rr">${resOptions(repState.reseller_id)}</select><span class="spacer"></span><span class="small muted">مجموع: <b>${bytes(total)}</b> · کسر از اعتبار: <b>${bytes(billed)}</b></span><button class="btn sm ghost" id="csv">${icon("download", "sm")}CSV</button></div>
-        <div class="chart" style="margin-bottom:14px">${XRCharts.bars(r.daily.map((d) => ({ label: XR.dayLabel(d.day), value: d.bytes, tip: `${XR.dayLabel(d.day)}: ${bytes(d.bytes)} · کسر: ${bytes(d.billed)}` })), { height: 180, fmt: (x) => bytes(x, true), highlightLast: true })}</div>
-        ${r.items.length ? `<div class="table-wrap"><table class="t responsive"><thead><tr><th>کاربر</th><th>نماینده</th><th>مصرف</th><th>کسر از اعتبار</th><th>روزهای فعال</th></tr></thead><tbody>
-        ${r.items.map((x) => `<tr><td data-l="کاربر"><b class="ltr">${esc(x.username)}</b>${x.deleted ? ' <span class="badge b-gray">حذف‌شده</span>' : ""}</td><td data-l="نماینده">${esc(x.reseller)}</td><td data-l="مصرف" class="num">${bytes(x.used)}</td><td data-l="کسر" class="num">${x.billed ? bytes(x.billed) : "-"}</td><td data-l="روزها">${fa(x.days)}</td></tr>`).join("")}</tbody></table></div>` : XR.emptyBox("در این بازه مصرفی ثبت نشده", "chart")}</div>`;
+        <select id="rr" aria-label="نماینده">${resOptions(repState.reseller_id)}</select><span class="spacer"></span><button class="btn sm ghost" id="csv">${icon("download", "sm")}خروجی CSV</button></div>
+        <div class="meta-strip"><span>مجموع مصرف: <b>${bytes(total)}</b></span><span>کسر از اعتبار: <b>${bytes(billed)}</b></span><span>کاربران: <b>${fa(r.items.length)}</b></span></div>
+        <div class="chart section">${XRCharts.bars(r.daily.map((d) => ({ label: XR.dayLabel(d.day), value: d.bytes, tip: `${XR.dayLabel(d.day)}: ${bytes(d.bytes)} · کسر: ${bytes(d.billed)}` })), { height: 190, fmt: (x) => bytes(x, true), highlightLast: true })}</div>
+        <div class="section">${r.items.length ? `<div class="table-wrap"><table class="t responsive"><thead><tr><th>کاربر</th><th>نماینده</th><th>مصرف</th><th>کسر از اعتبار</th><th>روزهای فعال</th></tr></thead><tbody>
+        ${r.items.map((x) => `<tr><td data-l="کاربر"><b class="ltr">${esc(x.username)}</b>${x.deleted ? ' <span class="badge b-gray">حذف‌شده</span>' : ""}</td><td data-l="نماینده">${esc(x.reseller)}</td><td data-l="مصرف" class="num">${bytes(x.used)}</td><td data-l="کسر" class="num">${x.billed ? bytes(x.billed) : "-"}</td><td data-l="روزها" class="num">${fa(x.days)}</td></tr>`).join("")}</tbody></table></div>` : XR.emptyBox("در این بازه مصرفی ثبت نشده", "chart")}</div></div>`;
       v.querySelectorAll("[data-d]").forEach((b) => b.addEventListener("click", () => { repState.days = Number(b.dataset.d); rerender(); }));
       v.querySelector("#rr").addEventListener("change", (e) => { repState.reseller_id = e.target.value; rerender(); });
       v.querySelector("#csv").addEventListener("click", () => XR.downloadCSV(`usage-${r.from}-${r.to}.csv`, [["username", "email", "reseller", "used_bytes", "billed_bytes", "days", "deleted"], ...r.items.map((x) => [x.username, x.email, x.reseller, x.used, x.billed, x.days, x.deleted ? 1 : 0])]));
     } },
-    inbounds: { title: "اینباندها", render: async (v) => {
-      inbounds = await api("/inbounds");
-      v.innerHTML = `<div class="card"><p class="hint">اینباندها از پنل ثنایی خوانده می‌شوند. برای هر نماینده می‌توانید اینباندهای مجاز را در بخش نمایندگان تعیین کنید.</p>
-        <div class="table-wrap"><table class="t responsive"><thead><tr><th>شناسه</th><th>نام</th><th>پروتکل</th><th>پورت</th><th>وضعیت</th><th>نمایندگان مجاز</th></tr></thead><tbody>
-        ${inbounds.map((i) => `<tr><td data-l="شناسه">${i.id}</td><td data-l="نام">${esc(i.remark)}</td><td data-l="پروتکل" class="ltr">${esc(i.protocol)} ${i.network ? "/ " + esc(i.network) : ""} ${i.security && i.security !== "none" ? "/ " + esc(i.security) : ""}</td><td data-l="پورت">${i.port}</td>
-          <td data-l="وضعیت">${i.enable ? badge("active") : badge("disabled")}</td><td data-l="نمایندگان" class="small">${resellers.filter((r) => r.allowed_inbounds.includes(i.id)).map((r) => esc(r.username)).join("، ") || "-"}</td></tr>`).join("")}
-        </tbody></table></div></div>`;
+    credits: { title: "تراکنش‌های اعتبار", sub: "گردش اعتبار همه نمایندگان", render: async (v) => {
+      v.innerHTML = `<div class="card"><div class="toolbar"><select id="cr" aria-label="نماینده">${resOptions(logState.credit_res || "", { admin: false })}</select></div><div id="crl">${XR.loadingBox()}</div></div>`;
+      const loadC = async () => { const r = await api("/credit-logs", { params: { size: 200, reseller_id: logState.credit_res } }); v.querySelector("#crl").innerHTML = creditRows(r.items, true); };
+      v.querySelector("#cr").addEventListener("change", (e) => { logState.credit_res = e.target.value; loadC().catch((er) => toast(er.message, "err")); });
+      await loadC();
     } },
-    logs: { title: "گزارش فعالیت‌ها", render: async (v) => {
+    inbounds: { title: "اینباندها", sub: "اینباندهای پنل ثنایی و نمایندگان مجاز", render: async (v) => {
+      inbounds = await api("/inbounds");
+      v.innerHTML = `<div class="card"><p class="hint">اینباندها از پنل ثنایی خوانده می‌شوند. اینباندهای مجاز هر نماینده در بخش نمایندگان تعیین می‌شود.</p>
+        ${inbounds.length ? `<div class="table-wrap"><table class="t responsive"><thead><tr><th>شناسه</th><th>نام</th><th>پروتکل</th><th>پورت</th><th>وضعیت</th><th>نمایندگان مجاز</th></tr></thead><tbody>
+        ${inbounds.map((i) => `<tr><td data-l="شناسه" class="num">${i.id}</td><td data-l="نام"><b>${esc(i.remark)}</b></td><td data-l="پروتکل" class="ltr">${esc(i.protocol)} ${i.network ? "/ " + esc(i.network) : ""} ${i.security && i.security !== "none" ? "/ " + esc(i.security) : ""}</td><td data-l="پورت" class="num">${i.port}</td>
+          <td data-l="وضعیت">${i.enable ? badge("active") : badge("disabled")}</td><td data-l="نمایندگان" class="small">${resellers.filter((r) => r.allowed_inbounds.includes(i.id)).map((r) => esc(r.username)).join("، ") || "-"}</td></tr>`).join("")}
+        </tbody></table></div>` : XR.emptyBox("اینباندی در پنل وجود ندارد", "plug")}</div>`;
+    } },
+    logs: { title: "گزارش فعالیت‌ها", sub: "همه عملیات انجام‌شده با IP و نتیجه", render: async (v) => {
       v.innerHTML = `<div class="card"><div class="toolbar">
-        <select id="lr">${resOptions(logState.reseller_id, { admin: false })}</select>
-        <select id="la"><option value="">همه نقش‌ها</option><option value="reseller">نماینده</option><option value="admin">مدیر</option><option value="system">سیستم</option></select>
-        <select id="lt"><option value="">همه عملیات</option>${Object.entries(ACTIONS).map(([k, t]) => `<option value="${k}">${t}</option>`).join("")}</select></div><div id="logs"></div></div>`;
+        <select id="lr" aria-label="نماینده">${resOptions(logState.reseller_id, { admin: false })}</select>
+        <select id="la" aria-label="نقش"><option value="">همه نقش‌ها</option><option value="reseller">نماینده</option><option value="admin">مدیر</option><option value="system">سیستم</option></select>
+        <select id="lt" aria-label="عملیات"><option value="">همه عملیات</option>${Object.entries(ACTIONS).map(([k, t]) => `<option value="${k}">${t}</option>`).join("")}</select></div><div id="logs">${XR.loadingBox()}</div></div>`;
       v.querySelector("#la").value = logState.actor_type; v.querySelector("#lt").value = logState.action;
       v.querySelector("#lr").addEventListener("change", (e) => { logState.reseller_id = e.target.value; logState.page = 1; loadLogs(); });
       v.querySelector("#la").addEventListener("change", (e) => { logState.actor_type = e.target.value; logState.page = 1; loadLogs(); });
       v.querySelector("#lt").addEventListener("change", (e) => { logState.action = e.target.value; logState.page = 1; loadLogs(); });
       await loadLogs();
     } },
-    settings: { title: "تنظیمات و اتصال", render: async (v) => {
+    settings: { title: "تنظیمات و اتصال", sub: "وضعیت اتصال به پنل ثنایی، ظاهر و رمز مدیر", render: async (v) => {
       const s = await api("/status");
       const f = s.features || {};
-      const pref = window.XRTheme ? XRTheme.get() : "auto";
       v.innerHTML = `<div class="grid g-2">
-        <div class="card"><h3>${icon("plug")}اتصال به پنل ثنایی</h3>
-          ${s.ok ? `<div class="alert ok">${icon("check")}اتصال برقرار است – حالت API: <b>${esc(s.mode)}</b> – ${fa(s.inbounds)} اینباند</div>` : `<div class="alert bad">${icon("alert")}${esc(s.error || "اتصال برقرار نیست")}</div>`}
-          <div class="kv"><div><div class="k">آدرس پنل</div><div class="v ltr small">${esc(s.xui_url)}</div></div>
-          <div><div class="k">حالت تنظیم‌شده</div><div class="v">${esc(s.configured_mode)}</div></div>
-          <div><div class="k">آدرس سابسکریپشن</div><div class="v ltr small">${esc(s.sub_base_url || "تنظیم نشده")}</div></div>
-          <div><div class="k">آخرین همگام‌سازی</div><div class="v small">${datetime(s.sync.last_ok)} (${fa(s.sync.duration_ms || 0)}ms · هر ${fa(s.sync_interval)} ثانیه)</div></div>
-          <div><div class="k">وضعیت آنلاین</div><div class="v small">${s.online.ok ? `${fa(s.online_count)} آنلاین · ${datetime(s.online.updated_at)}` : `دریافت نشد ${esc(s.online.error || "")}`}</div></div>
-          <div><div class="k">محدودیت دستگاه (HWID)</div><div class="v small">${f.hwid ? "پشتیبانی می‌شود" : "پنل پشتیبانی نمی‌کند (3x-ui 3.7.0+ لازم است)"}</div></div>
-          <div><div class="k">آمار روزانه/ماهانه</div><div class="v small">${esc(s.stats_timezone)} · ${s.stats_calendar === "jalali" ? "شمسی" : "میلادی"}</div></div>
-          <div><div class="k">توقف در اتمام اعتبار</div><div class="v small">${s.usage_hold_on_empty ? "فعال" : "غیرفعال"}</div></div></div>
-          <div class="btn-row" style="margin-top:12px"><button class="btn primary" data-act="sync">${icon("refresh", "sm")}همگام‌سازی فوری</button><button class="btn" data-act="reconnect">اتصال مجدد</button></div>
+        <div class="card"><div class="card-head"><h3>${icon("plug")}اتصال به پنل ثنایی</h3></div>
+          ${s.ok ? `<div class="alert ok">${icon("check")}<div>اتصال برقرار است · حالت API: <b>${esc(s.mode)}</b> · ${fa(s.inbounds)} اینباند</div></div>` : `<div class="alert bad">${icon("alert")}<div>${esc(s.error || "اتصال برقرار نیست")}</div></div>`}
+          <div class="kv"><div><span class="k">آدرس پنل</span><span class="v ltr small">${esc(s.xui_url)}</span></div>
+          <div><span class="k">حالت تنظیم‌شده</span><span class="v">${esc(s.configured_mode)}</span></div>
+          <div><span class="k">آدرس سابسکریپشن</span><span class="v ltr small">${esc(s.sub_base_url || "تنظیم نشده")}</span></div>
+          <div><span class="k">آخرین همگام‌سازی</span><span class="v small">${datetime(s.sync.last_ok)} (${fa(s.sync.duration_ms || 0)}ms · هر ${fa(s.sync_interval)} ثانیه)</span></div>
+          <div><span class="k">وضعیت آنلاین</span><span class="v small">${s.online.ok ? `${fa(s.online_count)} آنلاین · ${datetime(s.online.updated_at)}` : `دریافت نشد ${esc(s.online.error || "")}`}</span></div>
+          <div><span class="k">محدودیت دستگاه (HWID)</span><span class="v small">${f.hwid ? "پشتیبانی می‌شود" : "پنل پشتیبانی نمی‌کند (3x-ui 3.7.0+ لازم است)"}</span></div>
+          <div><span class="k">آمار روزانه / ماهانه</span><span class="v small">${esc(s.stats_timezone)} · ${s.stats_calendar === "jalali" ? "شمسی" : "میلادی"}</span></div>
+          <div><span class="k">توقف در اتمام اعتبار</span><span class="v small">${s.usage_hold_on_empty ? "فعال" : "غیرفعال"}</span></div></div>
+          <div class="action-list section"><button class="btn primary" data-act="sync">${icon("refresh", "sm")}همگام‌سازی فوری</button><button class="btn" data-act="reconnect">${icon("plug", "sm")}اتصال مجدد</button></div>
           <p class="hint">تنظیمات اتصال در فایل ‎/opt/xui-reseller/.env قرار دارد. پس از تغییر: <span class="ltr mono">systemctl restart xui-reseller</span></p></div>
-        <div class="card"><h3>ظاهر</h3><p class="hint">انتخاب شما در همین مرورگر ذخیره می‌شود و بعد از خروج و ورود دوباره هم حفظ می‌شود.</p>
-          <div class="seg" id="theme-seg"><button data-t="light">${icon("sun", "sm")} روشن</button><button data-t="dark">${icon("moon", "sm")} تاریک</button><button data-t="auto">خودکار (سیستم)</button></div>
-          <h3 style="margin-top:22px">تغییر رمز مدیر</h3><form class="form" id="pw">
-          <label class="f">رمز فعلی<input type="password" name="old_password" required class="ltr"></label>
-          <label class="f">رمز جدید<input type="password" name="new_password" required minlength="8" class="ltr"></label>
-          <div><button class="btn primary">ذخیره</button></div></form></div></div>`;
-      const seg = v.querySelector("#theme-seg");
-      const mark = (p) => seg.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.t === p));
-      mark(pref);
-      seg.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => { XRTheme.set(b.dataset.t); mark(b.dataset.t); }));
+        <div class="card"><div class="card-head"><h3>${icon("sun")}ظاهر</h3></div><p class="hint">انتخاب در همین مرورگر ذخیره می‌شود و پس از خروج و ورود دوباره حفظ می‌شود. تغییر بدون بارگذاری مجدد صفحه اعمال می‌شود.</p><div id="theme-pick"></div>
+          <div class="card-head section"><h3>${icon("key")}تغییر رمز مدیر</h3></div><form class="form" id="pw" novalidate>
+          <label class="f"><span>رمز فعلی</span><input type="password" name="old_password" required class="ltr" autocomplete="current-password"></label>
+          <label class="f"><span>رمز جدید (حداقل ۸ کاراکتر)</span><input type="password" name="new_password" required minlength="8" class="ltr" autocomplete="new-password"></label>
+          <div><button class="btn primary" type="submit">ذخیره رمز</button></div></form></div></div>`;
+      XR.themePicker(v.querySelector("#theme-pick"));
       const fm = v.querySelector("#pw");
-      fm.addEventListener("submit", (e) => { e.preventDefault(); busy(fm.querySelector("button"), async () => { await api("/password", { method: "POST", body: formData(fm) }); toast("رمز تغییر کرد", "ok"); fm.reset(); }).catch(() => {}); });
+      fm.addEventListener("submit", (e) => { e.preventDefault(); busy(fm.querySelector("button"), async () => { if (!fm.reportValidity()) throw new Error("رمز جدید باید حداقل ۸ کاراکتر باشد"); await api("/password", { method: "POST", body: formData(fm) }); toast("رمز تغییر کرد", "ok"); fm.reset(); }).catch(() => {}); });
     } },
   };
 
   async function loadList(silent = false) {
     const box = document.getElementById("list"); if (!box) return;
-    if (silent && document.querySelector(".modal-bg")) return;
-    const r = await api("/clients", { params: { page: listState.page, size: 25, search: listState.search, status: listState.status, sort: listState.sort, reseller_id: listState.reseller_id } });
-    box.innerHTML = ClientUI.table(r.items, { showReseller: true }) + XR.pager(r.total, r.page, r.size, "page");
+    if (silent && XR.state.modals.length) return;
+    const r = await api("/clients", { params: { ...ClientUI.listParams(listState), reseller_id: listState.reseller_id } });
+    if (r.page > 1 && !r.items.length) { listState.page = 1; return loadList(silent); }
+    box.innerHTML = ClientUI.table(r.items, { showReseller: true, sort: ClientUI.sortState(listState) }) + XR.pager(r.total, r.page, r.size, "page");
     const meta = document.getElementById("list-meta"); if (meta) meta.textContent = `${fa(r.total)} کاربر`;
   }
   async function loadLogs() {
@@ -315,27 +340,27 @@
     box.innerHTML = (r.items.length ? `<div class="table-wrap"><table class="t responsive"><thead><tr><th>زمان</th><th>انجام‌دهنده</th><th>عملیات</th><th>هدف</th><th>جزئیات</th><th>IP</th><th>نتیجه</th></tr></thead><tbody>
       ${r.items.map((x) => `<tr><td data-l="زمان" class="small">${datetime(x.created_at)}</td><td data-l="انجام‌دهنده"><span class="badge ${x.actor_type === "admin" ? "b-info" : x.actor_type === "system" ? "b-gray" : "b-ok"}">${x.actor_type === "admin" ? "مدیر" : x.actor_type === "system" ? "سیستم" : "نماینده"}</span> <span class="ltr">${esc(x.actor)}</span></td>
         <td data-l="عملیات">${ACTIONS[x.action] || esc(x.action)}</td><td data-l="هدف" class="ltr small">${esc(x.target)}</td>
-        <td data-l="جزئیات" class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(x.details)}">${esc(x.details)}</td><td data-l="IP" class="ltr small">${esc(x.ip)}</td>
+        <td data-l="جزئیات" class="mono ellipsis" title="${esc(x.details)}">${esc(x.details)}</td><td data-l="IP" class="ltr small">${esc(x.ip)}</td>
         <td data-l="نتیجه">${x.ok ? `<span class="badge b-ok">موفق</span>` : `<span class="badge b-bad">ناموفق</span>`}</td></tr>`).join("")}</tbody></table></div>` : XR.emptyBox("موردی نیست", "list")) + XR.pager(r.total, logState.page, 50, "logpage");
   }
   on("page", (t) => { listState.page = Number(t.dataset.page); loadList(); });
   on("logpage", (t) => { logState.page = Number(t.dataset.page); loadLogs(); });
   on("new-client", () => ClientUI.createDialog());
-  on("sync", (t) => busy(t, async () => { const s = await api("/sync", { method: "POST" }); toast(s.last_error ? "خطا: " + s.last_error : `همگام‌سازی شد (${fa(s.clients)} کاربر)`, s.last_error ? "err" : "ok"); rerender(); }).catch(() => {}));
+  on("sync", (t) => busy(t, async () => { const s = await api("/sync", { method: "POST" }); toast(s.last_error ? "خطا: " + s.last_error : `همگام‌سازی انجام شد (${fa(s.clients)} کاربر)`, s.last_error ? "err" : "ok"); rerender(); }).catch(() => {}));
   on("reconnect", (t) => busy(t, async () => { const s = await api("/reconnect", { method: "POST" }); toast(s.ok ? "اتصال برقرار شد" : s.error, s.ok ? "ok" : "err"); await loadRefs(); rerender(); }).catch(() => {}));
   on("logout", async () => { XR.stopTimers(); await api("/auth/logout", { method: "POST" }).catch(() => {}); showLogin(); });
 
   async function start() {
-    try { me = await api("/me"); } catch (e) { return; }
+    me = await api("/me");
     XR.state.features = me.features || {};
     XR.state.brand = me.brand || "پنل نمایندگی";
-    XR.shell({ brand: me.brand || "پنل نمایندگی", subtitle: "مدیر اصلی", user: me.username, nav: [
-      { id: "dashboard", title: "داشبورد", icon: "dash" }, { id: "resellers", title: "نمایندگان", icon: "store" },
-      { id: "users", title: "همه کاربران", icon: "users" }, { id: "usage", title: "گزارش مصرف", icon: "chart" },
-      { sec: "سیستم" }, { id: "inbounds", title: "اینباندها", icon: "plug" },
-      { id: "logs", title: "گزارش فعالیت‌ها", icon: "list" }, { id: "settings", title: "تنظیمات", icon: "cog" }] });
+    XR.shell({ brand: me.brand || "پنل نمایندگی", subtitle: "پنل مدیر اصلی", user: me.username, role: "مدیر اصلی", nav: [
+      { sec: "عمومی" }, { id: "dashboard", title: "داشبورد", icon: "dash" }, { id: "resellers", title: "نمایندگان", icon: "store" },
+      { id: "users", title: "همه کاربران", icon: "users" }, { sec: "گزارش‌ها" }, { id: "usage", title: "گزارش مصرف", icon: "chart" },
+      { id: "credits", title: "تراکنش‌های اعتبار", icon: "wallet" }, { id: "logs", title: "گزارش فعالیت‌ها", icon: "list" },
+      { sec: "سیستم" }, { id: "inbounds", title: "اینباندها", icon: "plug" }, { id: "settings", title: "تنظیمات", icon: "cog" }] });
     await loadRefs();
     rerender = XR.router(routes, "dashboard");
   }
-  api("/me", { noAuthRedirect: true }).then(() => start()).catch(() => showLogin());
+  api("/me", { noAuthRedirect: true }).then(() => start().catch((e) => toast(e.message, "err")), () => showLogin());
 })();

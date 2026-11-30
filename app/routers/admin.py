@@ -173,9 +173,17 @@ async def stats_live(reseller_id: int | None = None, a: Admin = Depends(current_
         q = q.filter(Client.reseller_id == reseller_id) if reseller_id else q.filter(Client.reseller_id.is_(None))
     rows = q.all()
     summ = usage.usage_summary(db, reseller_id)
-    return {"live": usage.live_rate(reseller_id), "online": sum(1 for c in rows if online_svc.is_online(c)),
+    pres = [online_svc.is_online(c) for c in rows]
+    if reseller_id is None:
+        credit = sum(r.credit_bytes for r in db.query(Reseller).all())
+    elif reseller_id:
+        credit = get_reseller(db, reseller_id).credit_bytes
+    else:
+        credit = None
+    return {"live": usage.live_rate(reseller_id), "online": sum(1 for o in pres if o is True),
+            "offline": sum(1 for o in pres if o is False), "total": len(rows),
             "online_known": online_svc.fresh(), "today": summ["today"], "month": summ["month"],
-            "current_total": sum(c.used for c in rows), "sync": sync_svc.state}
+            "current_total": sum(c.used for c in rows), "credit": credit, "sync": sync_svc.state}
 
 
 @router.get("/usage-report")
@@ -426,13 +434,14 @@ class BulkImportIn(BaseModel):
 
 @router.get("/clients")
 async def all_clients(search: str = "", status: str = "", reseller_id: int | None = None, sort: str = "new",
-                      page: int = 1, size: int = 25, a: Admin = Depends(current_admin), db: Session = Depends(get_db)):
+                      dir: str = "", presence: str = "", billing: str = "", page: int = 1, size: int = 25,
+                      a: Admin = Depends(current_admin), db: Session = Depends(get_db)):
     q = db.query(Client)
     if reseller_id is not None:
         q = q.filter(Client.reseller_id == (reseller_id or None)) if reseller_id else q.filter(Client.reseller_id.is_(None))
     rows = q.order_by(Client.id.desc()).all()
     names = {r.id: r.username for r in db.query(Reseller).all()}
-    res = paginate(sort_clients(filter_clients(rows, search, status), sort), page, size)
+    res = paginate(sort_clients(filter_clients(rows, search, status, presence, billing), sort, dir), page, size)
     res["items"] = [svc.client_out(c, names.get(c.reseller_id)) for c in res["items"]]
     return res
 

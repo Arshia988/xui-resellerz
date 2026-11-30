@@ -124,9 +124,10 @@ async def stats(r: Reseller = Depends(current_reseller), db: Session = Depends(g
 async def stats_live(r: Reseller = Depends(current_reseller), db: Session = Depends(get_db)):
     """Light endpoint polled by the dashboard every few seconds."""
     rows = db.query(Client).filter(Client.reseller_id == r.id).all()
-    on = sum(1 for c in rows if svc.online.is_online(c))
+    pres = [svc.online.is_online(c) for c in rows]
     summ = usage.usage_summary(db, r.id)
-    return {"live": usage.live_rate(r.id), "online": on, "online_known": svc.online.fresh(),
+    return {"live": usage.live_rate(r.id), "online": sum(1 for o in pres if o is True),
+            "offline": sum(1 for o in pres if o is False), "total": len(rows), "online_known": svc.online.fresh(),
             "today": summ["today"], "month": summ["month"], "credit": r.credit_bytes,
             "current_total": sum(c.used for c in rows)}
 
@@ -156,10 +157,11 @@ async def inbounds(r: Reseller = Depends(current_reseller)):
 
 # ---------------- clients ----------------
 @router.get("/clients")
-async def list_clients(search: str = "", status: str = "", sort: str = "new", page: int = 1, size: int = 25,
+async def list_clients(search: str = "", status: str = "", sort: str = "new", dir: str = "", presence: str = "",
+                       billing: str = "", page: int = 1, size: int = 25,
                        r: Reseller = Depends(current_reseller), db: Session = Depends(get_db)):
     rows = db.query(Client).filter(Client.reseller_id == r.id).order_by(Client.id.desc()).all()
-    res = paginate(sort_clients(filter_clients(rows, search, status), sort), page, size)
+    res = paginate(sort_clients(filter_clients(rows, search, status, presence, billing), sort, dir), page, size)
     res["items"] = [svc.client_out(c) for c in res["items"]]
     return res
 

@@ -38,7 +38,10 @@ function makeContext(storage, darkOS = false) {
   ctx.__attrs = attrs;
   return ctx;
 }
-const load = (ctx, f) => vm.runInContext(fs.readFileSync(path.join(JS, f), "utf8") + `\n;globalThis.XR=typeof XR!=="undefined"?XR:undefined;globalThis.ClientUI=typeof ClientUI!=="undefined"?ClientUI:undefined;globalThis.Dash=typeof Dash!=="undefined"?Dash:undefined;globalThis.XRCharts=typeof XRCharts!=="undefined"?XRCharts:undefined;`, ctx, { filename: f });
+// scripts are executed exactly like classic <script> tags: NO globals are injected. Modules must publish
+// themselves on window (window.XR / XRCharts / Dash / ClientUI) - the previous harness injected them, which hid
+// the production crash "Cannot read properties of undefined (reading 'ring')".
+const load = (ctx, f) => vm.runInContext(fs.readFileSync(path.join(JS, f), "utf8"), ctx, { filename: f });
 
 // ---------------- theme: persists across reloads / logout+login ----------------
 const store = {};
@@ -53,14 +56,14 @@ load(c2, "theme.js");
 check(c2.__attrs["data-theme"] === "dark", "dark theme restored on next page load");
 c2.XRTheme.set("auto");
 check(store["xr-theme"] === "auto", "auto preference stored");
-const src = ["common.js", "admin.js", "reseller.js"].map((f) => fs.readFileSync(path.join(JS, f), "utf8")).join("\n");
+const src = ["core.js", "dash.js", "clients.js", "admin.js", "reseller.js"].map((f) => fs.readFileSync(path.join(JS, f), "utf8")).join("\n");
 check(!/localStorage\.(removeItem|clear)/.test(src), "logout never clears the theme preference");
 
 // ---------------- load UI code ----------------
 const ctx = makeContext({});
-load(ctx, "theme.js"); load(ctx, "charts.js"); load(ctx, "common.js");
+load(ctx, "theme.js"); load(ctx, "charts.js"); load(ctx, "core.js"); load(ctx, "dash.js"); load(ctx, "clients.js");
 const { XR, ClientUI, Dash, XRCharts } = ctx;
-check(XR && ClientUI && Dash && XRCharts, "scripts load without DOM errors");
+check(XR && ClientUI && Dash && XRCharts, "scripts load and publish themselves on window");
 
 // formatting
 check(XR.bytes(1024 ** 3) === "۱ گیگ" && XR.bytes(null) === "نامحدود", "bytes formatting");
@@ -95,26 +98,26 @@ check(XRCharts.line([{ value: 1 }], {}).includes("ch-empty"), "line chart with <
 const ln = XRCharts.line([{ value: 1 }, { value: 3 }, { value: 2 }], { fmt: String });
 check(ln.includes("ch-line") && !ln.includes("NaN"), "line chart");
 const dn = XRCharts.donut([{ label: "x", value: 2, cls: "c1" }, { label: "y", value: 0, cls: "c2" }], { center: "2" });
-check((dn.match(/class="seg"/g) || []).length === 1, "donut skips empty segments");
+check((dn.match(/class="seg s\d"/g) || []).length === 1, "donut skips empty segments");
 check(XRCharts.ring(150).includes("100%") && XRCharts.ring(-5).includes("0%"), "ring clamps 0..100");
 
 // ---------------- render with real API data ----------------
 const write = (n, html) => fs.writeFileSync(path.join(OUT, n + ".html"), html);
 const st = fx("stats_reseller");
-const kp = Dash.kpis(st), ch = Dash.charts(st);
-check(kp.includes('data-k="speed"') && kp.includes('data-k="today"') && kp.includes('data-k="credit"') && kp.includes('data-k="online"'), "reseller KPI cards with live hooks");
+const kp = Dash.kpis(st), ch = Dash.body(st).html;
+check(kp.includes('data-k="speed"') && kp.includes('data-k="today"') && kp.includes('data-k="credit"') && ch.includes('data-k="online"') && ch.includes('data-k="offline"'), "reseller KPI cards + users card with live hooks");
 check(kp.includes(XR.bytes(st.usage.today)) && kp.includes(XR.bytes(st.usage.month)) && kp.includes(XR.bytes(st.credit.balance)), "KPI values come from the API");
-check(ch.includes("مصرف ۳۰ روز اخیر") && ch.includes("مصرف ۲۴ ساعت اخیر") && ch.includes("وضعیت کاربران"), "chart cards");
+check(ch.includes("مصرف کاربران") && ch.includes("۲۴ ساعت") && ch.includes("وضعیت حساب‌ها") && ch.includes("فعالیت‌های اخیر"), "chart + activity cards");
 check(!/NaN|undefined|Infinity/.test(kp + ch), "no NaN/undefined in dashboard");
 const todayBar = st.daily[st.daily.length - 1];
 check(ch.includes(XR.bytes(todayBar.bytes)), "today's bar tooltip matches API daily value");
 write("dash_reseller", kp + ch);
 const sa = fx("stats_admin");
-const akp = Dash.kpis(sa, { credit: false }) + Dash.charts(sa);
+const akp = Dash.kpis(sa, { credit: false }) + Dash.body(sa).html;
 check(!/NaN|undefined|Infinity/.test(akp), "admin dashboard renders");
 write("dash_admin", akp);
 const sr = fx("stats_admin_res");
-write("dash_admin_res", Dash.kpis(sr, { credit: true }) + Dash.charts(sr));
+write("dash_admin_res", Dash.kpis(sr, { credit: true }) + Dash.body(sr).html);
 
 // live in-place update
 const nodes = {};
@@ -131,11 +134,11 @@ check(t.includes("dot on") === cl.some((c) => c.online === true) && t.includes("
 check(!/NaN|undefined/.test(t), "table has no NaN/undefined");
 write("table_reseller", t);
 const ta = ClientUI.table(fx("clients_admin").items, { showReseller: true });
-check(ta.includes("<th>نماینده</th>"), "admin table shows reseller column");
+check(/<th class="c-reseller">نماینده<\/th>/.test(ta), "admin table shows reseller column");
 write("table_admin", ta);
 check(XR.presence({ online: null }).includes("dot unk") && XR.presence({ online: null }).includes("نامشخص"), "unknown status shown as unknown (not guessed)");
 check(XR.hwidBadge({ limit_hwid: 2, hwid_count: 2 }).includes("hw full") && XR.hwidBadge({ limit_hwid: 0, hwid_count: -1 }).includes("بدون محدودیت"), "HWID badge states");
-check(XR.hwidBadge({ limit_hwid: 3, hwid_count: -1 }).includes("?/"), "unknown device count shown as ?");
+check(XR.hwidBadge({ limit_hwid: 3, hwid_count: -1 }).includes("?<"), "unknown device count shown as ?");
 const pc = fx("panel_clients");
 check(Array.isArray(pc.emails) && pc.emails.length === pc.total, "import list: emails cover every page");
 

@@ -16,7 +16,7 @@
     el.setAttribute("data-theme", r);
     el.setAttribute("data-theme-pref", p);
     var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", r === "dark" ? "#0c111d" : "#f3f5fa");
+    if (meta) meta.setAttribute("content", r === "dark" ? "#0f1216" : "#f5f6f8");
     try { window.dispatchEvent(new CustomEvent("xr-theme", { detail: { pref: p, theme: r } })); } catch (e) { /* old browsers */ }
   }
   function set(p) { try { localStorage.setItem(KEY, p); } catch (e) { /* private mode */ } apply(p); }

@@ -323,7 +323,7 @@ check(j(r)["billing"] == "alloc", "alloc_charge import uses allocation billing")
 # pages still served
 check("theme.js" in httpx.get(APP + "/").text and "theme.js" in httpx.get(APP + ADMIN + "/").text,
       "theme script loaded on both panels")
-for f in ("charts.js", "theme.js", "common.js", "admin.js", "reseller.js"):
+for f in ("charts.js", "theme.js", "core.js", "dash.js", "clients.js", "admin.js", "reseller.js"):
     check(httpx.get(APP + f"/static/js/{f}").status_code == 200, f"static {f}")
 
 # real API responses for the frontend rendering test (tests/test_frontend.js)
