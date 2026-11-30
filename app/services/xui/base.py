@@ -39,6 +39,9 @@ class PanelClient:
     uuid: str = ""
     last_online: int = 0
     raw: dict[str, Any] = field(default_factory=dict)
+    reset_count: int | None = None  # v3 traffic.resetCount (None when the panel does not report it)
+    traffic_ok: bool = True  # False when the panel row carried no traffic block (counters unknown, not zero)
+    limit_hwid: int = 0
 
     @property
     def used(self) -> int:
@@ -55,6 +58,7 @@ class ClientSpec:
     limit_ip: int = 0
     enable: bool = True
     comment: str = ""
+    limit_hwid: int = 0
 
 
 @dataclass
@@ -90,8 +94,43 @@ def totp_now(secret_b32: str) -> str:
     return f"{code:06d}"
 
 
+class PanelRejected(XUIError):
+    """The panel answered with success=false (the endpoint exists but refused the request)."""
+
+
+class HWIDUnsupported(XUIError):
+    """The connected panel has no HWID device-limit API (needs 3x-ui v3.7.0 or newer)."""
+
+
+def norm_ts(v: Any) -> int:
+    """Panel timestamps are milliseconds; some endpoints return seconds - normalise to ms."""
+    try:
+        v = int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+    return v * 1000 if 0 < v < 10_000_000_000 else v
+
+
 class XUIAdapter:
     mode = "base"
+    supports_hwid = False
+
+    async def get_onlines(self) -> set[str]: raise NotImplementedError
+    async def get_last_online(self) -> dict[str, int]: return {}
+    async def counters(self, ref: ClientRef) -> dict | None: raise NotImplementedError
+    async def find_many(self, emails: list[str]) -> dict[str, tuple[PanelClient, dict, dict]]: raise NotImplementedError
+
+    async def hwid_supported(self) -> bool:
+        return False
+
+    async def list_hwids(self, ref: ClientRef) -> list[dict]:
+        raise HWIDUnsupported("این نسخه از پنل ثنایی محدودیت دستگاه (HWID) را پشتیبانی نمی‌کند")
+
+    async def delete_hwid(self, ref: ClientRef, hwid_id: int) -> None:
+        raise HWIDUnsupported("این نسخه از پنل ثنایی محدودیت دستگاه (HWID) را پشتیبانی نمی‌کند")
+
+    async def clear_hwids(self, ref: ClientRef) -> None:
+        raise HWIDUnsupported("این نسخه از پنل ثنایی محدودیت دستگاه (HWID) را پشتیبانی نمی‌کند")
 
     async def close(self) -> None: ...
     async def ping(self) -> dict: raise NotImplementedError

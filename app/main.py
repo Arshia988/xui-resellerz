@@ -13,7 +13,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .config import BASE_DIR, settings
 from .db import init_db
 from .routers import admin, reseller
-from .services.sync import sync_loop
+from .services.online import online_loop
+from .services.sync import hwid_loop, sync_loop
 from .services.xui import reset_xui
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -24,9 +25,10 @@ STATIC = BASE_DIR / "static"
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
-    task = asyncio.create_task(sync_loop())
+    tasks = [asyncio.create_task(sync_loop()), asyncio.create_task(online_loop()), asyncio.create_task(hwid_loop())]
     yield
-    task.cancel()
+    for t in tasks:
+        t.cancel()
     await reset_xui()
 
 

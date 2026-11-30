@@ -9,6 +9,7 @@ import uuid
 from fastapi import FastAPI, Form, Header, HTTPException, Request, Response
 
 MODE = os.environ.get("MOCK_MODE", "v3")
+HWID = os.environ.get("MOCK_HWID", "1") == "1"  # 0 = emulate a v3 panel older than 3.7.0 (no HWID API)
 TOKEN = "testtoken"
 app = FastAPI()
 
@@ -27,6 +28,11 @@ V3: dict[str, dict] = {}
 LEG: dict[int, list[dict]] = {1: [], 2: [], 3: []}
 STATS: dict[str, dict] = {}
 SESS = set()
+ONLINE: set[str] = set()
+LAST: dict[str, int] = {}
+DEVICES: dict[str, list[dict]] = {}  # email -> registered devices
+_dev_id = [0]
+FLAGS = {"no_traffic": False}  # emulate list rows without a traffic block
 
 
 def ok(obj=None, msg=""):
@@ -51,6 +57,8 @@ def legauth(request: Request):
 async def mock_usage(email: str, bytes: int):
     st = STATS.setdefault(email, {"up": 0, "down": 0, "enable": True})
     st["down"] += bytes
+    import time
+    LAST[email] = int(time.time() * 1000)
     # emulate native depletion job
     c = V3.get(email)
     if c and c["totalGB"] and st["up"] + st["down"] >= c["totalGB"]:
@@ -60,6 +68,52 @@ async def mock_usage(email: str, bytes: int):
             if lc["email"] == email and lc["totalGB"] and st["up"] + st["down"] >= lc["totalGB"]:
                 st["enable"] = False
     return ok(st)
+
+
+@app.post("/mock/flags")
+async def mock_flags(request: Request):
+    FLAGS.update(await request.json())
+    return ok(FLAGS)
+
+
+@app.post("/mock/online")
+async def mock_online(request: Request):
+    body = await request.json()
+    ONLINE.clear()
+    ONLINE.update(body.get("emails", []))
+    import time
+    for e in ONLINE:
+        LAST[e] = int(time.time() * 1000)
+    return ok(sorted(ONLINE))
+
+
+@app.post("/mock/panel_reset/{email}")
+async def mock_panel_reset(email: str, rc: int = 0):
+    """Reset done on the panel side (admin button / periodic reset), not through our app."""
+    st = STATS.setdefault(email, {"up": 0, "down": 0, "enable": True})
+    st["up"] = st["down"] = 0
+    st["resetCount"] = st.get("resetCount", 0) + rc
+    return ok(st)
+
+
+@app.get("/sub/{sub_id}")
+async def mock_sub(sub_id: str, x_hwid: str = Header("")):
+    """Emulates 3x-ui subscription HWID registration (limitHwid enforced at subscription fetch)."""
+    c = next((c for c in V3.values() if c.get("subId") == sub_id), None)
+    if not c or not HWID:
+        raise HTTPException(404)
+    limit = int(c.get("limitHwid") or 0)
+    devs = DEVICES.setdefault(c["email"], [])
+    if limit and not x_hwid:
+        raise HTTPException(404)
+    if x_hwid and not any(d["hwid"] == x_hwid for d in devs):
+        if limit and len(devs) >= limit:
+            raise HTTPException(404)
+        _dev_id[0] += 1
+        devs.append({"id": _dev_id[0], "hwid": x_hwid, "blocked": False, "firstSeen": 1735000000000,
+                     "lastSeen": 1735100000000, "userAgent": "Happ/1.0", "deviceOs": "android", "osVersion": "15",
+                     "deviceModel": "Pixel 9", "fingerprint": x_hwid[:12]})
+    return Response("vless://config", media_type="text/plain")
 
 
 @app.get("/mock/state")
@@ -76,7 +130,38 @@ if MODE == "v3":
 
     def v3view(c):
         st = STATS.get(c["email"], {"up": 0, "down": 0, "enable": True})
-        return {**c, "traffic": {"up": st["up"], "down": st["down"], "enable": st["enable"]}}
+        if FLAGS["no_traffic"]:
+            return {**c, "traffic": None}
+        return {**c, "traffic": {"up": st["up"], "down": st["down"], "enable": st["enable"],
+                                 "resetCount": st.get("resetCount", 0), "lastOnline": LAST.get(c["email"], 0)}}
+
+    @app.post("/panel/api/clients/onlines")
+    async def onlines(authorization: str = Header("")):
+        v3auth(authorization)
+        return ok(sorted(ONLINE))
+
+    @app.post("/panel/api/clients/lastOnline")
+    async def last_online(authorization: str = Header("")):
+        v3auth(authorization)
+        return ok({e: t // 1000 for e, t in LAST.items()})  # real panel example uses seconds here
+
+    if HWID:
+        @app.post("/panel/api/clients/hwids/{email}")
+        async def hwids(email: str, authorization: str = Header("")):
+            v3auth(authorization)
+            return ok([{k: v for k, v in d.items() if k != "hwid"} for d in DEVICES.get(email, [])])
+
+        @app.delete("/panel/api/clients/hwids/{email}/{hid}")
+        async def hwid_del(email: str, hid: int, authorization: str = Header("")):
+            v3auth(authorization)
+            DEVICES[email] = [d for d in DEVICES.get(email, []) if d["id"] != hid]
+            return ok()
+
+        @app.delete("/panel/api/clients/hwids/{email}")
+        async def hwid_clear(email: str, authorization: str = Header("")):
+            v3auth(authorization)
+            DEVICES[email] = [d for d in DEVICES.get(email, []) if d["blocked"]]
+            return ok()
 
     @app.get("/panel/api/clients/list")
     async def clist(authorization: str = Header("")):
@@ -97,7 +182,8 @@ if MODE == "v3":
         if email not in V3:
             return fail("client not found")
         st = STATS.get(email, {"up": 0, "down": 0, "enable": True})
-        return ok({"email": email, **st, "total": V3[email]["totalGB"], "expiryTime": V3[email]["expiryTime"]})
+        return ok({"email": email, **st, "resetCount": st.get("resetCount", 0), "lastOnline": LAST.get(email, 0),
+                   "total": V3[email]["totalGB"], "expiryTime": V3[email]["expiryTime"]})
 
     @app.post("/panel/api/clients/add")
     async def cadd(request: Request, authorization: str = Header("")):
@@ -111,6 +197,8 @@ if MODE == "v3":
                 return fail("inbound not found")
         c.setdefault("id", str(uuid.uuid4()))
         c["uuid"] = c["id"]
+        if not HWID:
+            c.pop("limitHwid", None)
         c["inboundIds"] = body["inboundIds"]
         V3[c["email"]] = c
         STATS[c["email"]] = {"up": 0, "down": 0, "enable": True}
@@ -124,6 +212,8 @@ if MODE == "v3":
         body = await request.json()
         c = V3[email]
         for k, v in body.items():
+            if k == "limitHwid" and not HWID:
+                continue  # unknown field silently ignored by older panels
             if k == "id":
                 c["uuid"] = v
             c[k] = v
@@ -145,7 +235,7 @@ if MODE == "v3":
     @app.post("/panel/api/clients/resetTraffic/{email}")
     async def creset(email: str, authorization: str = Header("")):
         v3auth(authorization)
-        STATS[email] = {"up": 0, "down": 0, "enable": True}
+        STATS[email] = {"up": 0, "down": 0, "enable": True, "resetCount": STATS.get(email, {}).get("resetCount", 0)}
         return ok()
 
     @app.post("/panel/api/clients/{email}/attach")
@@ -190,6 +280,16 @@ else:
                         "clientStats": [{"email": c["email"], **STATS.get(c["email"], {"up": 0, "down": 0, "enable": True}),
                                          "total": c["totalGB"], "expiryTime": c["expiryTime"]} for c in clients]})
         return ok(out)
+
+    @app.post("/panel/api/inbounds/onlines")
+    async def lonlines(request: Request):
+        legauth(request)
+        return ok(sorted(ONLINE))
+
+    @app.post("/panel/api/inbounds/lastOnline")
+    async def llast(request: Request):
+        legauth(request)
+        return ok(dict(LAST))
 
     def all_emails():
         return {c["email"] for lst in LEG.values() for c in lst}

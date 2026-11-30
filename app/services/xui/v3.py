@@ -7,7 +7,8 @@ from urllib.parse import quote
 
 import httpx
 
-from .base import ClientRef, ClientSpec, PanelClient, XUIAdapter, XUIError, gen_password, gen_uuid, totp_now
+from .base import (ClientRef, ClientSpec, HWIDUnsupported, PanelClient, PanelRejected, XUIAdapter, XUIError, gen_password, gen_uuid,
+                   norm_ts, totp_now)
 
 
 def _q(s: str) -> str:
@@ -19,6 +20,7 @@ def parse_v3_client(item: dict) -> PanelClient:
     traffic = item.get("traffic") or c.get("traffic") or {}
     if not isinstance(traffic, dict):
         traffic = {}
+    has_traffic = bool(traffic) and ("up" in traffic or "down" in traffic)
     enable = bool(c.get("enable", True))
     t_enable = traffic.get("enable", True)
     inbound_ids = item.get("inboundIds") or c.get("inboundIds") or []
@@ -35,13 +37,17 @@ def parse_v3_client(item: dict) -> PanelClient:
         limit_ip=int(c.get("limitIp") or 0),
         comment=c.get("comment") or "",
         uuid=uid or "",
-        last_online=int(traffic.get("lastOnline") or c.get("lastOnline") or 0),
+        last_online=norm_ts(traffic.get("lastOnline") or c.get("lastOnline") or 0),
         raw=c,
+        reset_count=int(traffic["resetCount"]) if traffic.get("resetCount") is not None else None,
+        limit_hwid=int(c.get("limitHwid") or 0),
+        traffic_ok=has_traffic,
     )
 
 
 class V3Adapter(XUIAdapter):
     mode = "v3"
+    supports_hwid = True  # verified per call: endpoints answer 404 on panels older than 3.7.0
 
     def __init__(self, base_url: str, token: str = "", username: str = "", password: str = "",
                  totp_secret: str = "", verify: bool = False, timeout: int = 20):
@@ -49,6 +55,7 @@ class V3Adapter(XUIAdapter):
         self.token = token
         self.username, self.password, self.totp_secret = username, password, totp_secret
         self._csrf = ""
+        self._hwid_ok: bool | None = None
         self._logged_in = False
         self._login_lock = asyncio.Lock()
         headers = {"Accept": "application/json"}
@@ -121,7 +128,7 @@ class V3Adapter(XUIAdapter):
             raise XUIError(f"پاسخ نامعتبر از پنل (HTTP {r.status_code})") from e
         if isinstance(data, dict) and "success" in data:
             if not data.get("success"):
-                raise XUIError(data.get("msg") or "پنل عملیات را رد کرد")
+                raise PanelRejected(data.get("msg") or "پنل عملیات را رد کرد")
             return data.get("obj")
         return data
 
@@ -165,14 +172,97 @@ class V3Adapter(XUIAdapter):
         pc = parse_v3_client(obj)
         try:
             t = await self._req("GET", f"/panel/api/clients/traffic/{_q(ref.email)}") or {}
-            if isinstance(t, dict):
+            if isinstance(t, dict) and ("up" in t or "down" in t):
                 pc.up, pc.down = int(t.get("up") or 0), int(t.get("down") or 0)
+                pc.traffic_ok = True
                 if t.get("enable") is False:
                     pc.enable = False
-                pc.last_online = int(t.get("lastOnline") or pc.last_online or 0)
+                pc.last_online = norm_ts(t.get("lastOnline") or pc.last_online or 0)
+                if t.get("resetCount") is not None:
+                    pc.reset_count = int(t["resetCount"])
         except XUIError:
             pass
         return pc
+
+    async def counters(self, ref: ClientRef) -> dict | None:
+        """Exact counters for settlement. Never guesses: if the traffic record cannot be read, raise."""
+        try:
+            t = await self._req("GET", f"/panel/api/clients/traffic/{_q(ref.email)}")
+        except PanelRejected as e:
+            if "not found" in str(e).lower() or "یافت" in str(e):
+                return None
+            raise
+        if not isinstance(t, dict) or not ("up" in t or "down" in t):
+            raise XUIError("رکورد ترافیک کاربر از پنل دریافت نشد")
+        d = {ref.email: int(t.get("up") or 0) + int(t.get("down") or 0)}
+        if t.get("resetCount") is not None:
+            d["#" + ref.email] = int(t["resetCount"])
+        return d
+
+    async def find_many(self, emails: list[str]) -> dict[str, tuple[PanelClient, dict, dict]]:
+        panel = await self.list_clients()
+        out = {}
+        for e in emails:
+            pc = panel.get(e)
+            if pc and not pc.traffic_ok:  # list without traffic block: read the exact counter
+                cnt = await self.counters(ClientRef(e, pc.sub_id, pc.inbound_ids, {}))
+                if cnt is not None:
+                    pc.up, pc.down, pc.traffic_ok = 0, cnt.get(e, 0), True
+            if pc:
+                cnt = {e: pc.used}
+                if pc.reset_count is not None:
+                    cnt["#" + e] = pc.reset_count
+                out[e] = (pc, {}, cnt)
+        return out
+
+    # ---------------- online status ----------------
+    async def get_onlines(self) -> set[str]:
+        obj = await self._req("POST", "/panel/api/clients/onlines")
+        return {str(x) for x in (obj or []) if x}
+
+    async def get_last_online(self) -> dict[str, int]:
+        obj = await self._req("POST", "/panel/api/clients/lastOnline")
+        return {str(k): norm_ts(v) for k, v in (obj or {}).items()} if isinstance(obj, dict) else {}
+
+    # ---------------- HWID (3x-ui >= 3.7.0) ----------------
+    async def _hwid_req(self, method: str, path: str, json: Any = None) -> Any:
+        try:
+            return await self._req(method, path, json=json)
+        except XUIError as e:
+            if "404" in str(e):
+                raise HWIDUnsupported("API دستگاه‌ها (HWID) در این نسخه پنل وجود ندارد؛ 3x-ui نسخه 3.7.0 یا جدیدتر لازم است") from e
+            raise
+
+    async def hwid_supported(self) -> bool:
+        """Probe the HWID route once per adapter: a JSON answer (even success=false) means the route exists."""
+        if self._hwid_ok is None:
+            try:
+                await self._req("POST", "/panel/api/clients/hwids/" + _q("__xr_probe__"))
+                self._hwid_ok = True
+            except PanelRejected:
+                self._hwid_ok = True
+            except XUIError:
+                self._hwid_ok = False
+        return self._hwid_ok
+
+    async def list_hwids(self, ref: ClientRef) -> list[dict]:
+        obj = await self._hwid_req("POST", f"/panel/api/clients/hwids/{_q(ref.email)}") or []
+        out = []
+        for d in obj:
+            if not isinstance(d, dict):
+                continue
+            out.append({"id": int(d.get("id") or 0), "blocked": bool(d.get("blocked")),
+                        "first_seen": norm_ts(d.get("firstSeen")), "last_seen": norm_ts(d.get("lastSeen")),
+                        "user_agent": str(d.get("userAgent") or "")[:200], "os": str(d.get("deviceOs") or "")[:40],
+                        "os_version": str(d.get("osVersion") or "")[:40],
+                        "model": str(d.get("deviceModel") or "")[:80], "fingerprint": str(d.get("fingerprint") or "")[:16]})
+        return out
+
+    async def delete_hwid(self, ref: ClientRef, hwid_id: int) -> None:
+        await self._hwid_req("DELETE", f"/panel/api/clients/hwids/{_q(ref.email)}/{int(hwid_id)}")
+
+    async def clear_hwids(self, ref: ClientRef) -> None:
+        await self._hwid_req("DELETE", f"/panel/api/clients/hwids/{_q(ref.email)}")
 
     async def find_client(self, email: str):
         pc = await self.get_client(ClientRef(email, "", [], {}))
@@ -183,7 +273,7 @@ class V3Adapter(XUIAdapter):
         body = {
             "client": {
                 "email": spec.email, "subId": spec.sub_id, "totalGB": int(spec.total_bytes),
-                "expiryTime": int(spec.expiry_ms), "limitIp": int(spec.limit_ip), "limitHwid": 0,
+                "expiryTime": int(spec.expiry_ms), "limitIp": int(spec.limit_ip), "limitHwid": int(spec.limit_hwid),
                 "tgId": 0, "enable": bool(spec.enable), "comment": spec.comment,
             },
             "inboundIds": [int(i) for i in spec.inbound_ids],
@@ -201,6 +291,8 @@ class V3Adapter(XUIAdapter):
             body["enable"] = bool(changes["enable"])
         if "limit_ip" in changes:
             body["limitIp"] = int(changes["limit_ip"])
+        if "limit_hwid" in changes:
+            body["limitHwid"] = int(changes["limit_hwid"])
         if "comment" in changes:
             body["comment"] = changes["comment"]
         if "sub_id" in changes:

@@ -179,7 +179,12 @@ COOKIE_SECURE=$secure
 TRUST_PROXY=false
 SECRET_KEY=$(openssl rand -hex 32)
 SESSION_HOURS=12
-SYNC_INTERVAL=60
+SYNC_INTERVAL=30
+ONLINE_INTERVAL=10
+HWID_SYNC_INTERVAL=600
+STATS_TIMEZONE=Asia/Tehran
+STATS_CALENDAR=jalali
+USAGE_HOLD_ON_EMPTY=true
 NEAR_EXPIRY_DAYS=3
 NEAR_TRAFFIC_PERCENT=85
 BRAND_NAME=پنل نمایندگی
@@ -263,7 +268,11 @@ do_update(){
   [[ -d "$DIR" ]] || die "ابتدا نصب کنید"
   install_deps; fetch_source
   cp -a "$DIR/data" "/root/xui-reseller-backup-$(date +%Y%m%d%H%M%S)"
-  copy_source; setup_venv; fetch_font; systemctl restart $SVC; green "✓ به‌روزرسانی انجام شد (پشتیبان در /root)"
+  copy_source; setup_venv; fetch_font
+  blue "→ اعمال Migrationهای دیتابیس ..."
+  systemctl stop $SVC 2>/dev/null || true
+  (cd "$DIR" && "$DIR/venv/bin/python" manage.py migrate) || die "Migration ناموفق بود؛ پشتیبان دیتابیس در /root است"
+  systemctl restart $SVC; green "✓ به‌روزرسانی انجام شد (پشتیبان در /root)"
 }
 
 do_uninstall(){

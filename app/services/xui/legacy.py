@@ -17,7 +17,7 @@ from urllib.parse import quote, urlencode, urlparse
 
 import httpx
 
-from .base import (ClientRef, ClientSpec, PanelClient, XUIAdapter, XUIError, gen_password, gen_uuid,
+from .base import (ClientRef, ClientSpec, PanelClient, XUIAdapter, XUIError, gen_password, gen_uuid, norm_ts,
                    totp_now)
 
 SUPPORTED = ("vless", "vmess", "trojan", "shadowsocks")
@@ -51,6 +51,7 @@ def _ss_password(method: str) -> str:
 
 class LegacyAdapter(XUIAdapter):
     mode = "legacy"
+    supports_hwid = False  # 3x-ui v2.x has no HWID device limit
 
     def __init__(self, base_url: str, username: str, password: str, totp_secret: str = "",
                  verify: bool = False, timeout: int = 20, sub_base_url: str = "", link_host: str = ""):
@@ -63,6 +64,7 @@ class LegacyAdapter(XUIAdapter):
                                       headers={"Accept": "application/json"})
         self._logged_in = False
         self._lock = asyncio.Lock()
+        self._no_last_online = False  # /lastOnline only exists on newer v2 releases
 
     async def close(self) -> None:
         await self.http.aclose()
@@ -156,7 +158,7 @@ class LegacyAdapter(XUIAdapter):
                     up=int(st.get("up") or 0), down=int(st.get("down") or 0),
                     sub_id=c.get("subId") or "", inbound_ids=[int(ib["id"])],
                     limit_ip=int(c.get("limitIp") or 0), comment=c.get("comment") or "",
-                    uuid=_client_key(ib.get("protocol", ""), c), last_online=int(st.get("lastOnline") or 0), raw=c,
+                    uuid=_client_key(ib.get("protocol", ""), c), last_online=norm_ts(st.get("lastOnline") or 0), raw=c,
                 )
         return res
 
@@ -184,12 +186,13 @@ class LegacyAdapter(XUIAdapter):
         return self.aggregate(ref, await self.list_parts())
 
     async def find_client(self, email: str):
-        ibs = await self._inbounds()
-        parts = self._parts_from(ibs)
+        return self._find_in(await self.list_parts(), email)
+
+    @staticmethod
+    def _find_in(parts: dict[str, PanelClient], email: str):
         pc = parts.get(email)
         if not pc:
             return None
-        # collect sibling entries sharing the same subId (multi-inbound users)
         lmap = {}
         for p in parts.values():
             if p.email == email or (pc.sub_id and p.sub_id == pc.sub_id):
@@ -197,7 +200,37 @@ class LegacyAdapter(XUIAdapter):
                 if str(ibid) not in lmap:
                     lmap[str(ibid)] = {"email": p.email, "key": p.uuid}
         ref = ClientRef(email, pc.sub_id, [int(k) for k in lmap], lmap)
-        return self.aggregate(ref, parts), lmap
+        return LegacyAdapter.aggregate(ref, parts), lmap
+
+    async def find_many(self, emails: list[str]) -> dict[str, tuple[PanelClient, dict, dict]]:
+        parts = await self.list_parts()
+        out = {}
+        for e in emails:
+            f = self._find_in(parts, e)
+            if f:
+                pc, lmap = f
+                out[e] = (pc, lmap, {p["email"]: parts[p["email"]].used for p in lmap.values() if p["email"] in parts})
+        return out
+
+    async def counters(self, ref: ClientRef) -> dict | None:
+        parts = await self.list_parts()
+        found = {p["email"]: parts[p["email"]].used for p in ref.lmap.values() if p.get("email") in parts}
+        return found or None
+
+    # ---------------- online status ----------------
+    async def get_onlines(self) -> set[str]:
+        obj = await self._req("POST", "/panel/api/inbounds/onlines")
+        return {str(x) for x in (obj or []) if x}
+
+    async def get_last_online(self) -> dict[str, int]:
+        if self._no_last_online:
+            return {}
+        try:
+            obj = await self._req("POST", "/panel/api/inbounds/lastOnline", retry=False)
+        except XUIError:
+            self._no_last_online = True  # fall back to clientStats.lastOnline from the sync job
+            return {}
+        return {str(k): norm_ts(v) for k, v in (obj or {}).items()} if isinstance(obj, dict) else {}
 
     # ---------------- writes ----------------
     def _build_client(self, ib: dict, email: str, spec: ClientSpec) -> tuple[dict, str]:

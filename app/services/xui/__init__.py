@@ -5,7 +5,9 @@ import asyncio
 import logging
 
 from ...config import settings
-from .base import ClientRef, ClientSpec, PanelClient, XUIAdapter, XUIError, gen_sub_id  # noqa: F401
+from .base import (ClientRef, ClientSpec, HWIDUnsupported, PanelClient, PanelRejected, XUIAdapter,  # noqa: F401
+                   XUIError,
+                   gen_sub_id)
 from .legacy import LegacyAdapter
 from .v3 import V3Adapter
 

@@ -39,6 +39,8 @@ def get_db():
 
 
 def init_db() -> None:
+    """Bring the schema to the latest version through the versioned migrations (never create_all)."""
     from . import models  # noqa: F401
+    from .migrations import upgrade
 
-    Base.metadata.create_all(bind=engine)
+    upgrade(engine)

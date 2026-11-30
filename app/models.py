@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import time
 
-from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, Column, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 
 from .db import Base
 
@@ -83,6 +83,17 @@ class Client(Base):
     synced_at = Column(BigInteger, default=0)
     created_at = Column(BigInteger, default=now_ms)
     updated_at = Column(BigInteger, default=now_ms)
+    # --- usage accounting (migration 0002) ---
+    # alloc: volume is charged up-front from reseller credit; usage: real consumption is charged (imports)
+    billing = Column(String(8), default="alloc", nullable=False)
+    # JSON {counter_key: last_seen_bytes}; NULL = not initialised yet (first observation = baseline, no charge)
+    usage_seen = Column(Text, nullable=True)
+    usage_version = Column(Integer, default=0, nullable=False)  # optimistic lock for the accounting step
+    credit_hold = Column(Boolean, default=False, nullable=False)  # paused because reseller credit is empty
+    # --- device limit (3x-ui v3.7+) ---
+    limit_hwid = Column(Integer, default=0, nullable=False)
+    hwid_count = Column(Integer, default=-1, nullable=False)  # -1 = unknown
+    hwid_synced_at = Column(BigInteger, default=0, nullable=False)
 
     @property
     def inbound_ids(self) -> list[int]:
@@ -109,6 +120,16 @@ class Client(Base):
     @property
     def used(self) -> int:
         return int(self.up or 0) + int(self.down or 0)
+
+    @property
+    def seen(self) -> dict | None:
+        if self.usage_seen is None or self.usage_seen == "":
+            return None
+        try:
+            v = json.loads(self.usage_seen)
+            return v if isinstance(v, dict) else None
+        except ValueError:
+            return None
 
 
 Index("ix_clients_reseller_username", Client.reseller_id, Client.username, unique=True)
@@ -139,3 +160,35 @@ class ActivityLog(Base):
     ip = Column(String(64), default="")
     ok = Column(Boolean, default=True)
     created_at = Column(BigInteger, default=now_ms, index=True)
+
+
+class UsageDaily(Base):
+    """Real consumption per client per day (stats timezone). Deltas only - survives panel counter resets."""
+    __tablename__ = "usage_daily"
+    __table_args__ = (UniqueConstraint("client_id", "day", name="uq_usage_daily_client_day"),)
+    id = Column(Integer, primary_key=True)
+    client_id = Column(Integer, nullable=False, index=True)  # no FK: history must survive client deletion
+    reseller_id = Column(Integer, default=0, nullable=False, index=True)  # 0 = admin-owned
+    email = Column(String(128), default="")
+    day = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD
+    used_bytes = Column(BigInteger, default=0, nullable=False)
+    billed_bytes = Column(BigInteger, default=0, nullable=False)
+    updated_at = Column(BigInteger, default=now_ms)
+
+
+class UsageHourly(Base):
+    """Per-reseller consumption per hour (for charts)."""
+    __tablename__ = "usage_hourly"
+    __table_args__ = (UniqueConstraint("reseller_id", "hour_ms", name="uq_usage_hourly_res_hour"),)
+    id = Column(Integer, primary_key=True)
+    reseller_id = Column(Integer, default=0, nullable=False, index=True)
+    hour_ms = Column(BigInteger, nullable=False, index=True)  # epoch ms of the hour start
+    used_bytes = Column(BigInteger, default=0, nullable=False)
+    billed_bytes = Column(BigInteger, default=0, nullable=False)
+
+
+class SchemaMigration(Base):
+    __tablename__ = "schema_migrations"
+    version = Column(String(32), primary_key=True)
+    name = Column(String(128), default="")
+    applied_at = Column(BigInteger, default=now_ms)

@@ -1,10 +1,14 @@
 """Super-admin API, mounted under <ADMIN_PATH>/api so it is separated from the reseller API."""
 from __future__ import annotations
 
+import asyncio
+import json
 import re
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -13,10 +17,14 @@ from ..models import ActivityLog, Admin, Client, CreditLog, Reseller, now_ms
 from ..security import (ADMIN_COOKIE, _DUMMY_HASH, client_ip, current_admin, hash_password, ip_throttle,
                         make_token, require_csrf, set_session_cookie, throttle, verify_password)
 from ..services import clients as svc
+from ..services import ledger
+from ..services import online as online_svc
 from ..services import sync as sync_svc
+from ..services import usage
 from ..services.audit import Actor, log
 from ..services.xui import XUIError, get_xui, reset_xui
-from .common import CreateIn, LoginIn, PasswordIn, build_client_routes, filter_clients, paginate
+from .common import (CreateIn, LoginIn, PasswordIn, build_client_routes, build_stats, credit_info, features,
+                     filter_clients, paginate, report_range, sort_clients)
 
 router = APIRouter(prefix=settings.admin_path + "/api", tags=["admin"])
 PREFIX_RE = re.compile(r"^[a-z0-9]{2,10}$")
@@ -58,6 +66,11 @@ def reseller_stats(db: Session, r: Reseller) -> dict:
         "spent": -sum(x.delta_bytes for x in db.query(CreditLog).filter(CreditLog.reseller_id == r.id,
                                                                           CreditLog.delta_bytes < 0,
                                                                           ~CreditLog.reason.like("admin%")).all()),
+        "granted": credit_info(db, r.id, r.credit_bytes)["granted"],
+        "today": (summ := usage.usage_summary(db, r.id))["today"], "month": summ["month"],
+        "online": sum(1 for c in rows if online_svc.is_online(c)),
+        "usage_billed": sum(1 for c in rows if c.billing == "usage"),
+        "held": sum(1 for c in rows if c.credit_hold),
     }
 
 
@@ -95,7 +108,7 @@ async def logout(response: Response):
 
 @router.get("/me")
 async def me(a: Admin = Depends(current_admin)):
-    return {"id": a.id, "username": a.username, "brand": settings.brand_name}
+    return {"id": a.id, "username": a.username, "brand": settings.brand_name, "features": await features()}
 
 
 @router.post("/password")
@@ -130,10 +143,64 @@ async def dashboard(a: Admin = Depends(current_admin), db: Session = Depends(get
     }
 
 
+@router.get("/stats")
+async def stats(reseller_id: int | None = None, a: Admin = Depends(current_admin), db: Session = Depends(get_db)):
+    """reseller_id omitted = whole system, 0 = admin-owned clients, N = one reseller."""
+    q = db.query(Client)
+    if reseller_id is None:
+        rows = q.all()
+        bal = sum(r.credit_bytes for r in db.query(Reseller).all())
+        credit = credit_info(db, None, bal)
+    elif reseller_id == 0:
+        rows = q.filter(Client.reseller_id.is_(None)).all()
+        credit = None
+    else:
+        r = get_reseller(db, reseller_id)
+        rows = q.filter(Client.reseller_id == r.id).all()
+        credit = credit_info(db, r.id, r.credit_bytes)
+    out = build_stats(db, rows, reseller_id, credit)
+    if reseller_id is None:
+        out["resellers"] = [reseller_stats(db, r) for r in db.query(Reseller).order_by(Reseller.id).all()]
+    out["sync"] = sync_svc.state
+    return out
+
+
+@router.get("/stats/live")
+async def stats_live(reseller_id: int | None = None, a: Admin = Depends(current_admin),
+                     db: Session = Depends(get_db)):
+    q = db.query(Client)
+    if reseller_id is not None:
+        q = q.filter(Client.reseller_id == reseller_id) if reseller_id else q.filter(Client.reseller_id.is_(None))
+    rows = q.all()
+    summ = usage.usage_summary(db, reseller_id)
+    return {"live": usage.live_rate(reseller_id), "online": sum(1 for c in rows if online_svc.is_online(c)),
+            "online_known": online_svc.fresh(), "today": summ["today"], "month": summ["month"],
+            "current_total": sum(c.used for c in rows), "sync": sync_svc.state}
+
+
+@router.get("/usage-report")
+async def usage_report(reseller_id: int | None = None, days: int = Query(30, ge=1, le=366),
+                       a: Admin = Depends(current_admin), db: Session = Depends(get_db)):
+    start, end = report_range(days)
+    names = {c.id: c.username for c in db.query(Client).all()}
+    rnames = {r.id: r.username for r in db.query(Reseller).all()}
+    items = usage.client_report(db, reseller_id, start, end)
+    for x in items:
+        x["username"] = names.get(x["client_id"]) or x["email"]
+        x["deleted"] = x["client_id"] not in names
+        x["reseller"] = rnames.get(x["reseller_id"], "مدیر" if not x["reseller_id"] else f"#{x['reseller_id']}")
+    return {"from": start, "to": end, "items": items, "daily": usage.daily_series(db, reseller_id, days)}
+
+
 @router.get("/status")
 async def status(a: Admin = Depends(current_admin)):
     info = {"xui_url": settings.xui_url, "configured_mode": settings.xui_api_mode,
-            "sub_base_url": settings.sub_base_url, "sync": sync_svc.state, "ok": False}
+            "sub_base_url": settings.sub_base_url, "sync": sync_svc.state, "ok": False,
+            "online": {k: v for k, v in online_svc.state.items() if k in ("updated_at", "error", "ok")},
+            "online_count": len(online_svc.state["emails"]), "hwid": sync_svc.hwid_state,
+            "features": await features(), "stats_timezone": settings.stats_timezone,
+            "stats_calendar": settings.stats_calendar, "sync_interval": settings.sync_interval,
+            "usage_hold_on_empty": settings.usage_hold_on_empty}
     try:
         xui = await get_xui()
         info.update(await xui.ping())
@@ -145,6 +212,7 @@ async def status(a: Admin = Depends(current_admin)):
 
 @router.post("/sync")
 async def sync_now(a: Admin = Depends(current_admin)):
+    await online_svc.refresh()
     return await sync_svc.sync_once()
 
 
@@ -231,10 +299,7 @@ async def create_reseller(body: ResellerIn, request: Request, a: Admin = Depends
     db.flush()
     actor = actor_of(request, a)
     if body.credit_gb:
-        amount = svc.gb_to_bytes(body.credit_gb)
-        r.credit_bytes = amount
-        db.add(CreditLog(reseller_id=r.id, delta_bytes=amount, balance_after=amount, reason="admin_initial",
-                         actor=actor.label))
+        ledger.apply(db, r.id, svc.gb_to_bytes(body.credit_gb), "admin_initial", actor=actor.label)
     log(db, actor, "reseller.create", username, {"credit_gb": body.credit_gb, "inbounds": body.allowed_inbounds},
         reseller_id=r.id)
     db.commit()
@@ -266,16 +331,18 @@ async def adjust_credit(rid: int, body: CreditIn, request: Request, a: Admin = D
     r = get_reseller(db, rid)
     amount = svc.gb_to_bytes(body.gb)
     async with svc.lock_for(r.id):
-        db.refresh(r)
-        if r.credit_bytes + amount < 0:
-            raise HTTPException(400, "موجودی نماینده نمی‌تواند منفی شود")
         actor = actor_of(request, a)
-        r.credit_bytes += amount
-        db.add(CreditLog(reseller_id=r.id, delta_bytes=amount, balance_after=r.credit_bytes,
-                         reason="admin_add" if amount >= 0 else "admin_sub", client_email=body.reason[:128],
-                         actor=actor.label))
+        try:
+            ledger.apply(db, r.id, amount, "admin_add" if amount >= 0 else "admin_sub", email=body.reason[:128],
+                         actor=actor.label, allow_negative=False)
+        except ledger.InsufficientCredit as e:
+            db.rollback()
+            raise HTTPException(400, "موجودی نماینده نمی‌تواند منفی شود") from e
         log(db, actor, "reseller.credit", r.username, {"gb": body.gb, "reason": body.reason}, reseller_id=r.id)
         db.commit()
+    if amount > 0 and db.query(Client).filter(Client.reseller_id == r.id, Client.credit_hold.is_(True)).count():
+        asyncio.create_task(sync_svc.sync_once())  # resume paused usage-billed clients right away
+    db.refresh(r)
     return reseller_stats(db, r)
 
 
@@ -341,21 +408,31 @@ class TransferIn(BaseModel):
     reseller_id: int | None = None
 
 
+Billing = Literal["usage", "alloc_charge", "none"]
+
+
 class ImportIn(BaseModel):
     email: str = Field(min_length=1, max_length=128)
     reseller_id: int | None = None
-    charge: bool = False
+    charge: bool = False  # backwards compatible alias of billing="alloc_charge"
+    billing: Billing | None = None
+
+
+class BulkImportIn(BaseModel):
+    emails: list[str] = Field(min_length=1, max_length=2000)
+    reseller_id: int | None = None
+    billing: Billing = "usage"
 
 
 @router.get("/clients")
-async def all_clients(search: str = "", status: str = "", reseller_id: int | None = None, page: int = 1,
-                      size: int = 25, a: Admin = Depends(current_admin), db: Session = Depends(get_db)):
+async def all_clients(search: str = "", status: str = "", reseller_id: int | None = None, sort: str = "new",
+                      page: int = 1, size: int = 25, a: Admin = Depends(current_admin), db: Session = Depends(get_db)):
     q = db.query(Client)
     if reseller_id is not None:
         q = q.filter(Client.reseller_id == (reseller_id or None)) if reseller_id else q.filter(Client.reseller_id.is_(None))
     rows = q.order_by(Client.id.desc()).all()
     names = {r.id: r.username for r in db.query(Reseller).all()}
-    res = paginate(filter_clients(rows, search, status), page, size)
+    res = paginate(sort_clients(filter_clients(rows, search, status), sort), page, size)
     res["items"] = [svc.client_out(c, names.get(c.reseller_id)) for c in res["items"]]
     return res
 
@@ -366,7 +443,7 @@ async def admin_create_client(body: CreateIn, request: Request, a: Admin = Depen
     owner = get_reseller(db, body.reseller_id) if body.reseller_id else None
     c = await svc.create(db, actor_of(request, a), owner, username=body.username, gb=body.gb, days=body.days,
                          inbound_ids=body.inbound_ids, limit_ip=body.limit_ip,
-                         start_on_first_use=body.start_on_first_use, note=body.note)
+                         start_on_first_use=body.start_on_first_use, note=body.note, limit_hwid=body.limit_hwid)
     return svc.client_out(c, owner.username if owner else None)
 
 
@@ -388,60 +465,140 @@ async def transfer(cid: int, body: TransferIn, request: Request, a: Admin = Depe
     return svc.client_out(c, new.username if new else None)
 
 
-@router.get("/panel-clients")
-async def panel_clients(search: str = "", a: Admin = Depends(current_admin), db: Session = Depends(get_db)):
-    """Clients that exist on 3x-ui but are not managed by this system (candidates for import)."""
-    try:
-        panel = await (await get_xui()).list_clients()
-    except XUIError as e:
-        raise HTTPException(502, f"خطای پنل ثنایی: {e}") from e
+def _managed_emails(db: Session) -> set[str]:
     managed = set()
     for c in db.query(Client).all():
         managed.add(c.email)
         for p in c.lmap.values():
-            managed.add(p.get("email"))
+            if p.get("email"):
+                managed.add(p["email"])
+    return managed
+
+
+class BillingIn(BaseModel):
+    billing: Literal["usage", "alloc"]
+
+
+@router.post("/clients/{cid}/billing")
+async def client_billing(cid: int, body: BillingIn, request: Request, a: Admin = Depends(current_admin),
+                         db: Session = Depends(get_db)):
+    c = db.get(Client, cid)
+    if not c:
+        raise HTTPException(404, "کاربر یافت نشد")
+    c = await svc.set_billing(db, actor_of(request, a), c, body.billing)
+    if body.billing == "alloc" and c.panel_state == "ok" and c.enable and not c.locked:
+        try:  # was possibly paused by credit hold
+            await (await get_xui()).update_client(svc.ref_of(c), {"enable": True})
+        except XUIError:
+            pass
+    owner = db.get(Reseller, c.reseller_id) if c.reseller_id else None
+    return svc.client_out(c, owner.username if owner else None)
+
+
+@router.get("/panel-clients")
+async def panel_clients(search: str = "", page: int = 1, size: int = Query(50, ge=1, le=200),
+                        a: Admin = Depends(current_admin), db: Session = Depends(get_db)):
+    """Clients that exist on 3x-ui but are not managed by this system (candidates for import).
+    `emails` lists every matching candidate (all pages) so the UI can offer "select all"."""
+    try:
+        panel = await (await get_xui()).list_clients()
+    except XUIError as e:
+        raise HTTPException(502, f"خطای پنل ثنایی: {e}") from e
+    managed = _managed_emails(db)
     s = search.strip().lower()
-    out = [{"email": pc.email, "total": pc.total, "used": pc.used, "expiry_ms": pc.expiry_ms, "enable": pc.enable,
-            "inbound_ids": pc.inbound_ids, "sub_id": pc.sub_id}
-           for pc in panel.values() if pc.email not in managed and (not s or s in pc.email.lower())]
-    return out[:500]
+    cands = sorted((pc for pc in panel.values() if pc.email not in managed and (not s or s in pc.email.lower())),
+                   key=lambda pc: pc.email.lower())
+    res = paginate(cands, page, size)
+    res["items"] = [{"email": pc.email, "total": pc.total, "used": pc.used, "expiry_ms": pc.expiry_ms,
+                     "enable": pc.enable, "inbound_ids": pc.inbound_ids, "sub_id": pc.sub_id,
+                     "comment": pc.comment} for pc in res["items"]]
+    res["emails"] = [pc.email for pc in cands][:5000]
+    res["managed"] = len(managed)
+    return res
+
+
+def _import_one(db: Session, actor: Actor, owner: Reseller | None, pc, lmap: dict, counters: dict,
+                billing: str) -> Client:
+    username = pc.email.lower()
+    if owner and username.startswith(owner.prefix + "_"):
+        username = username[len(owner.prefix) + 1:]
+    username = re.sub(r"[^a-z0-9_.-]", "_", username)[:32] or "user"
+    if db.query(Client).filter(Client.reseller_id == (owner.id if owner else None),
+                               Client.username == username).first():
+        username = (username[:26] + "_" + str(now_ms())[-5:])
+    mode = "usage" if (owner and billing == "usage") else "alloc"
+    c = Client(reseller_id=owner.id if owner else None, username=username, email=pc.email, sub_id=pc.sub_id,
+               total_bytes=pc.total, expiry_ms=pc.expiry_ms, limit_ip=pc.limit_ip, enable=pc.enable,
+               note=pc.comment, billing=mode, usage_version=0, limit_hwid=pc.limit_hwid or 0,
+               # baseline = counters at import time: only consumption AFTER the import is accounted/charged
+               usage_seen=json.dumps(counters or {}, sort_keys=True))
+    c.inbound_ids = pc.inbound_ids
+    c.lmap = lmap or {}
+    svc.apply_panel(c, pc)
+    db.add(c)
+    db.flush()
+    if owner and billing == "alloc_charge" and pc.total > 0:
+        ledger.apply(db, owner.id, -pc.total, "admin_import", email=pc.email, actor=actor.label)
+    log(db, actor, "client.import", pc.email, {"reseller_id": owner.id if owner else None, "billing": billing},
+        reseller_id=owner.id if owner else 0)
+    return c
+
+
+async def _bulk_import(db: Session, actor: Actor, owner: Reseller | None, emails: list[str], billing: str) -> dict:
+    seen, ordered = set(), []
+    for e in emails:
+        e = (e or "").strip()
+        if e and e not in seen:
+            seen.add(e)
+            ordered.append(e)
+    imported, skipped = [], []
+    async with usage.exclusive():  # no sync may run between reading the counters and storing the baseline
+        try:
+            found = await (await get_xui()).find_many(ordered)
+        except XUIError as e:
+            raise HTTPException(502, f"خطای پنل ثنایی: {e}") from e
+        managed = _managed_emails(db)
+        for e in ordered:
+            if e in managed:
+                skipped.append({"email": e, "reason": "قبلاً وارد شده است"})
+                continue
+            if e not in found:
+                skipped.append({"email": e, "reason": "در پنل ثنایی یافت نشد"})
+                continue
+            pc, lmap, counters = found[e]
+            parts = {p.get("email") for p in (lmap or {}).values()} - {e}
+            if parts & managed:
+                skipped.append({"email": e, "reason": "ورودی مرتبط (همان subId) قبلاً وارد شده است"})
+                continue
+            try:
+                c = _import_one(db, actor, owner, pc, lmap, counters, billing)
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                skipped.append({"email": e, "reason": "قبلاً وارد شده است"})
+                continue
+            managed |= {e} | parts
+            imported.append(svc.client_out(c, owner.username if owner else None))
+    return {"imported": imported, "skipped": skipped, "count": len(imported)}
 
 
 @router.post("/import")
 async def import_client(body: ImportIn, request: Request, a: Admin = Depends(current_admin),
                         db: Session = Depends(get_db)):
     owner = get_reseller(db, body.reseller_id) if body.reseller_id else None
-    if db.query(Client).filter(Client.email == body.email).first():
-        raise HTTPException(400, "این کاربر قبلاً در سیستم ثبت شده است")
-    try:
-        found = await (await get_xui()).find_client(body.email)
-    except XUIError as e:
-        raise HTTPException(502, f"خطای پنل ثنایی: {e}") from e
-    if not found:
-        raise HTTPException(404, "کاربر در پنل ثنایی یافت نشد")
-    pc, lmap = found
-    username = body.email.lower()
-    if owner and username.startswith(owner.prefix + "_"):
-        username = username[len(owner.prefix) + 1:]
-    username = re.sub(r"[^a-z0-9_.-]", "_", username)[:32] or "user"
-    if owner and db.query(Client).filter(Client.reseller_id == owner.id, Client.username == username).first():
-        username = (username[:26] + "_" + str(now_ms())[-5:])
-    actor = actor_of(request, a)
-    c = Client(reseller_id=owner.id if owner else None, username=username, email=pc.email, sub_id=pc.sub_id,
-               total_bytes=pc.total, expiry_ms=pc.expiry_ms, limit_ip=pc.limit_ip, enable=pc.enable,
-               note=pc.comment)
-    c.inbound_ids = pc.inbound_ids
-    c.lmap = lmap or {}
-    svc.apply_panel(c, pc)
-    db.add(c)
-    if owner and body.charge and pc.total > 0:
-        owner.credit_bytes -= pc.total
-        db.add(CreditLog(reseller_id=owner.id, delta_bytes=-pc.total, balance_after=owner.credit_bytes,
-                         reason="admin_import", client_email=pc.email, actor=actor.label))
-    log(db, actor, "client.import", pc.email, {"reseller_id": body.reseller_id, "charge": body.charge},
-        reseller_id=owner.id if owner else 0)
-    db.commit()
-    return svc.client_out(c, owner.username if owner else None)
+    billing = body.billing or ("alloc_charge" if body.charge else "none")
+    res = await _bulk_import(db, actor_of(request, a), owner, [body.email], billing)
+    if not res["imported"]:
+        reason = res["skipped"][0]["reason"] if res["skipped"] else "ناموفق"
+        raise HTTPException(404 if "یافت نشد" in reason else 400, reason)
+    return res["imported"][0]
+
+
+@router.post("/import/bulk")
+async def import_bulk(body: BulkImportIn, request: Request, a: Admin = Depends(current_admin),
+                      db: Session = Depends(get_db)):
+    owner = get_reseller(db, body.reseller_id) if body.reseller_id else None
+    return await _bulk_import(db, actor_of(request, a), owner, body.emails, body.billing)
 
 
 build_client_routes(router, current_admin, resolve)

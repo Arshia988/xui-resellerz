@@ -7,6 +7,9 @@
   python manage.py reset-reseller USER PASS    reset a reseller password
   python manage.py test                        test the connection to 3x-ui
   python manage.py info                        print panel URLs
+  python manage.py migrate                     apply pending database migrations
+  python manage.py migrate status              list migrations
+  python manage.py migrate down VERSION        roll back migrations newer than VERSION (0 = all)
 """
 from __future__ import annotations
 
@@ -102,6 +105,25 @@ def info() -> None:
     print(f"admin panel    : {scheme}://<server>:{settings.app_port}{settings.admin_path}/")
 
 
+def migrate(args: list[str]) -> None:
+    from app.db import engine
+    from app import migrations as m
+
+    if not args:
+        ran = m.upgrade(engine)
+        print("applied:", ", ".join(ran) if ran else "nothing (up to date)")
+    elif args[0] == "status":
+        for v, name, done in m.status(engine):
+            print(f"  {v}  {'applied' if done else 'pending'}  {name}")
+    elif args[0] == "down" and len(args) == 2:
+        target = args[1].zfill(4) if args[1] != "0" else "0"
+        ran = m.downgrade(engine, target)
+        print("rolled back:", ", ".join(ran) if ran else "nothing")
+    else:
+        print(__doc__)
+        sys.exit(1)
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     args = sys.argv[2:]
@@ -117,6 +139,8 @@ if __name__ == "__main__":
         test()
     elif cmd == "info":
         info()
+    elif cmd == "migrate":
+        migrate(args)
     else:
         print(__doc__)
         sys.exit(1)

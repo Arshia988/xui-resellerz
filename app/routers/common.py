@@ -6,13 +6,17 @@ from __future__ import annotations
 
 from typing import Callable, Literal
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from ..config import settings
 from ..db import get_db
-from ..models import Client
+from ..models import Client, CreditLog, now_ms
 from ..services import clients as svc
+from ..services import online as online_svc
+from ..services import usage
 from ..services.qr import qr_svg
 from ..services.xui import XUIError, get_xui
 
@@ -26,6 +30,7 @@ class CreateIn(BaseModel):
     days: int = Field(ge=0, le=MAX_DAYS)
     inbound_ids: list[int] = Field(min_length=1, max_length=50)
     limit_ip: int = Field(0, ge=0, le=1000)
+    limit_hwid: int = Field(0, ge=0, le=svc.MAX_HWID)
     start_on_first_use: bool = False
     note: str = Field("", max_length=500)
     reseller_id: int | None = None  # admin only
@@ -55,6 +60,7 @@ class EnableIn(BaseModel):
 class EditIn(BaseModel):
     note: str | None = Field(None, max_length=500)
     limit_ip: int | None = Field(None, ge=0, le=1000)
+    limit_hwid: int | None = Field(None, ge=0, le=svc.MAX_HWID)
     inbound_ids: list[int] | None = Field(None, max_length=50)
 
 
@@ -77,7 +83,14 @@ def filter_clients(rows: list[Client], search: str = "", status: str = "") -> li
             continue
         if status:
             st = svc.status_of(c)
-            if status == "near":
+            if status in ("online", "offline"):
+                on = online_svc.is_online(c)
+                if on is None or on != (status == "online"):
+                    continue
+            elif status == "usage":
+                if c.billing != "usage":
+                    continue
+            elif status == "near":
                 if not svc.is_near(c):
                     continue
             elif status == "inactive":
@@ -87,6 +100,80 @@ def filter_clients(rows: list[Client], search: str = "", status: str = "") -> li
                 continue
         out.append(c)
     return out
+
+
+SORTS = {
+    "new": (lambda c: -(c.id or 0)),
+    "name": (lambda c: c.username),
+    "usage": (lambda c: -c.used),
+    "remaining": (lambda c: (c.total_bytes - c.used) if c.total_bytes > 0 else float("inf")),
+    "expiry": (lambda c: c.expiry_ms if c.expiry_ms > 0 else float("inf")),
+    "online": (lambda c: (0 if online_svc.is_online(c) else 1, -online_svc.last_seen(c))),
+}
+
+
+def sort_clients(rows: list[Client], sort: str) -> list[Client]:
+    return sorted(rows, key=SORTS.get(sort, SORTS["new"]))
+
+
+def build_stats(db: Session, rows: list[Client], rid: int | None, credit: dict | None) -> dict:
+    """Dashboard statistics for one reseller (rid), the admin-owned clients (rid=0) or everything (None)."""
+    now = now_ms()
+    by_status: dict[str, int] = {}
+    on = off = 0
+    for c in rows:
+        st = svc.status_of(c, now)
+        by_status[st] = by_status.get(st, 0) + 1
+        o = online_svc.is_online(c)
+        if o is True:
+            on += 1
+        elif o is False:
+            off += 1
+    active = by_status.get("active", 0)
+    out = {
+        "counts": {"total": len(rows), "active": active, "inactive": len(rows) - active, "by_status": by_status,
+                   "online": on, "offline": off, "online_known": online_svc.fresh(),
+                   "near": sum(1 for c in rows if svc.is_near(c, now)),
+                   "usage_billed": sum(1 for c in rows if c.billing == "usage")},
+        "usage": {**usage.usage_summary(db, rid, now), "current_total": sum(c.used for c in rows),
+                  "allocated_to_users": sum(c.total_bytes for c in rows)},
+        "live": usage.live_rate(rid),
+        "hourly": usage.hourly_series(db, rid, 24, now),
+        "daily": usage.daily_series(db, rid, 30, now),
+        "online_updated_at": online_svc.state["updated_at"],
+        "sync_interval": settings.sync_interval, "online_interval": settings.online_interval,
+    }
+    if credit is not None:
+        out["credit"] = credit
+    return out
+
+
+def credit_info(db: Session, rid: int | None, balance: int) -> dict:
+    """granted = everything the admin charged (initial + top-ups - deductions); spent = granted - balance."""
+    q = db.query(func.coalesce(func.sum(CreditLog.delta_bytes), 0)).filter(
+        CreditLog.reason.in_(("admin_initial", "admin_add", "admin_sub")))
+    u = db.query(func.coalesce(func.sum(CreditLog.delta_bytes), 0)).filter(CreditLog.reason == "usage")
+    if rid is not None:
+        q = q.filter(CreditLog.reseller_id == rid)
+        u = u.filter(CreditLog.reseller_id == rid)
+    granted = int(q.scalar() or 0)
+    return {"balance": int(balance), "granted": granted, "spent": max(0, granted - int(balance)),
+            "usage_charged": -int(u.scalar() or 0)}
+
+
+async def features() -> dict:
+    try:
+        xui = await get_xui()
+        return {"mode": xui.mode, "hwid": await xui.hwid_supported(), "panel_ok": True}
+    except XUIError as e:
+        return {"mode": "", "hwid": False, "panel_ok": False, "error": str(e)}
+
+
+def report_range(days: int) -> tuple[str, str]:
+    from datetime import timedelta
+
+    end = usage.local_today()
+    return (end - timedelta(days=max(1, days) - 1)).isoformat(), end.isoformat()
 
 
 def paginate(items: list, page: int, size: int) -> dict:
@@ -152,7 +239,8 @@ def build_client_routes(router: APIRouter, principal_dep: Callable, resolve: Cal
     async def client_edit(cid: int, body: EditIn, request: Request, db: Session = Depends(get_db),
                           p=Depends(principal_dep)):
         actor, owner, c = resolve(request, db, p, cid)
-        c = await svc.edit(db, actor, owner, c, note=body.note, limit_ip=body.limit_ip, inbound_ids=body.inbound_ids)
+        c = await svc.edit(db, actor, owner, c, note=body.note, limit_ip=body.limit_ip, inbound_ids=body.inbound_ids,
+                           limit_hwid=body.limit_hwid)
         return svc.client_out(c)
 
     @router.post("/clients/{cid}/regenerate")
@@ -167,6 +255,32 @@ def build_client_routes(router: APIRouter, principal_dep: Callable, resolve: Cal
         refunded = await svc.delete(db, actor, owner, c)
         return {"ok": True, "refunded": refunded}
 
+    @router.get("/clients/{cid}/devices")
+    async def client_devices(cid: int, request: Request, db: Session = Depends(get_db), p=Depends(principal_dep)):
+        actor, owner, c = resolve(request, db, p, cid)
+        return await svc.devices(db, c)
+
+    @router.delete("/clients/{cid}/devices/{hid}")
+    async def client_device_delete(cid: int, hid: int, request: Request, db: Session = Depends(get_db),
+                                   p=Depends(principal_dep)):
+        actor, owner, c = resolve(request, db, p, cid)
+        return await svc.remove_device(db, actor, owner, c, hid)
+
+    @router.delete("/clients/{cid}/devices")
+    async def client_devices_clear(cid: int, request: Request, db: Session = Depends(get_db),
+                                   p=Depends(principal_dep)):
+        actor, owner, c = resolve(request, db, p, cid)
+        return await svc.remove_device(db, actor, owner, c, None)
+
+    @router.get("/clients/{cid}/usage")
+    async def client_usage(cid: int, request: Request, days: int = Query(30, ge=1, le=180),
+                           db: Session = Depends(get_db), p=Depends(principal_dep)):
+        actor, owner, c = resolve(request, db, p, cid)
+        # a reseller only sees consumption recorded while the client belonged to them
+        scope = owner.id if (actor.type == "reseller" and owner is not None) else None
+        series = usage.daily_series(db, scope, days, client_id=c.id)
+        return {"daily": series, "total": sum(x["bytes"] for x in series), "billing": c.billing}
+
     @router.get("/qr")
-    async def qr(data: str, p=Depends(principal_dep)):
+    async def qr(data: str = Query(max_length=4000), p=Depends(principal_dep)):
         return Response(qr_svg(data), media_type="image/svg+xml", headers={"Cache-Control": "no-store"})

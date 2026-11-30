@@ -70,7 +70,16 @@ class Settings:
     trust_proxy: bool = field(default_factory=lambda: _bool("TRUST_PROXY", False))
     session_hours: int = field(default_factory=lambda: _int("SESSION_HOURS", 12))
     database_url: str = field(default_factory=lambda: os.environ.get("DATABASE_URL", f"sqlite:///{BASE_DIR / 'data' / 'reseller.db'}"))
-    sync_interval: int = field(default_factory=lambda: _int("SYNC_INTERVAL", 60))
+    sync_interval: int = field(default_factory=lambda: _int("SYNC_INTERVAL", 30))
+    # online status is polled separately (light endpoints: onlines + lastOnline)
+    online_interval: int = field(default_factory=lambda: _int("ONLINE_INTERVAL", 10))
+    # registered HWID devices are refreshed in the background (v3 panels only); 0 disables
+    hwid_sync_interval: int = field(default_factory=lambda: _int("HWID_SYNC_INTERVAL", 600))
+    # timezone + calendar used for "today" / "this month" statistics
+    stats_timezone: str = field(default_factory=lambda: os.environ.get("STATS_TIMEZONE", "Asia/Tehran"))
+    stats_calendar: str = field(default_factory=lambda: os.environ.get("STATS_CALENDAR", "jalali").lower())
+    # usage-billed clients of a reseller whose credit reached zero are paused on the panel
+    usage_hold_on_empty: bool = field(default_factory=lambda: _bool("USAGE_HOLD_ON_EMPTY", True))
     near_expiry_days: int = field(default_factory=lambda: _int("NEAR_EXPIRY_DAYS", 3))
     near_traffic_percent: int = field(default_factory=lambda: _int("NEAR_TRAFFIC_PERCENT", 85))
     brand_name: str = field(default_factory=lambda: os.environ.get("BRAND_NAME", "پنل نمایندگی"))
